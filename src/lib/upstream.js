@@ -1,17 +1,45 @@
 import { json } from "./http.js";
 
-function isJsonResponse(resp) {
-  const ct = resp.headers.get("content-type") || "";
-  return ct.toLowerCase().includes("application/json");
-}
+const MAX_ERROR_BYTES = 16 * 1024;
+const INSPECTION_TIMEOUT_MS = 2_500;
 
 export async function readUpstreamErrorCode(resp) {
-  if (!isJsonResponse(resp)) return null;
+  const ct = resp.headers.get("content-type")?.toLowerCase() ?? "";
+  if (!ct.includes("application/json") || !resp.body ||
+      Number(resp.headers.get("content-length")) > MAX_ERROR_BYTES) return null;
+  const clone = resp.clone();
+  const reader = clone.body.getReader();
+  let complete = false;
+  let timer;
+  // The byte cap does not bound time: a body that stalls after partial data
+  // would otherwise block cooldown recording and failover indefinitely.
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error("inspection_timeout"));
+    }, INSPECTION_TIMEOUT_MS);
+  });
+  deadline.catch(() => {});
   try {
-    const data = await resp.json();
-    return data?.error?.code || null;
+    const bytes = new Uint8Array(MAX_ERROR_BYTES);
+    let count = 0;
+    for (;;) {
+      const pending = reader.read();
+      pending.catch(() => {});
+      const { value, done } = await Promise.race([pending, deadline]);
+      if (done) { complete = true; break; }
+      if (count + value.byteLength > bytes.length) return null;
+      bytes.set(value, count);
+      count += value.byteLength;
+    }
+    const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, count)));
+    return typeof data?.error?.code === "string" ? data.error.code : null;
   } catch {
     return null;
+  } finally {
+    // Do not await cancellation of one tee branch: the client still owns the
+    // response body on the other branch, including when inspection hit its cap.
+    clearTimeout(timer);
+    if (!complete) void reader.cancel().catch(() => {});
   }
 }
 
@@ -38,7 +66,8 @@ export async function callUpstream(origReq, env, apiKey, requestBody) {
   const init = {
     method: origReq.method,
     headers: new Headers(origReq.headers),
-    body: requestBody,
+    body: requestBody === undefined ? origReq.body : requestBody,
+    redirect: "manual", // Never send a credential to a redirect target.
     cf: { cacheEverything: false },
   };
 
@@ -69,11 +98,8 @@ export async function callUpstream(origReq, env, apiKey, requestBody) {
   init.signal = controller.signal;
 
   try {
-    const resp = await fetch(url, init);
-    clearTimeout(timeoutId);
-    return resp;
-  } catch (_err) {
-    clearTimeout(timeoutId);
+    return await fetch(url, init);
+  } catch {
     return json(
       {
         error: {
@@ -83,14 +109,7 @@ export async function callUpstream(origReq, env, apiKey, requestBody) {
       },
       { status: 502 },
     );
+  } finally {
+    clearTimeout(timeoutId);
   }
-}
-
-export function mirrorUpstream(resp) {
-  // Return streaming response without consuming body.
-  return new Response(resp.body, {
-    status: resp.status,
-    statusText: resp.statusText,
-    headers: resp.headers,
-  });
 }

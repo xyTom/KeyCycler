@@ -1,23 +1,20 @@
 # KeyCycler (Pro)
 
-基于 Cloudflare Workers + Durable Objects + D1 + Queues 的 OpenAI API Key 调度/轮换系统。
-
-面向「Key 很多（可达 100 万）、单 Key RPM 很低（例如 3）、高并发」场景：通过 **DO 调度** 做主动限频与冷却，显著减少 429；D1 只存长期状态（UNKNOWN/ACTIVE/INVALID/QUOTA），避免频繁写库；Queues 仅处理状态迁移。 如果使用场景是「Key 不多（低于 1万）、单 Key RPM 很高（例如 100）、高并发」，则需要考虑使用普通版本，架构更加简洁高效，节省资源，代码在main分支上。
-
-## 核心特性
-
-- 256 分片（`key_id` 前 2 个 hex 字符）+ 每分片一个 DO，水平扩展
-- 双热池：`ring_active` 优先，`ring_unknown` 兜底，冷启动可用
-- 渐进验证：UNKNOWN 被用到且请求非鉴权失败时自动提升为 ACTIVE
-- 429 冷却持久化：写入 SQLite-backed DO 存储，DO 重启不丢冷却
-- 写放大控制：成功请求不写 D1、不发 Queue；仅状态迁移写入
+基于 Cloudflare Workers、SQLite-backed Durable Objects、D1 和 Queues 的多 Key 轮换与故障转移代理。每个分片内的热池使用单一游标轮换（ACTIVE 与 UNKNOWN 平权，不再出现一半 Key 永远轮不到的问题），并在单 Key 触发限流或失效时自动切换至健康 Key。
 
 ## 架构概览
 
-- Worker `/v1/*`：代理到 Cloudflare AI Gateway（OpenAI provider）
-- DO `KeyShardV2`：发放 key（lease）+ 处理 429/失效/额度耗尽（report）+ alarm 补池
-- D1 `keys`：长期状态与管理查询
-- Queue `key-events`：只写入状态迁移（PROMOTE/INVALID/QUOTA）
+- Worker `/v1/*`：最多尝试 3 次故障转移（每次最多探测 3 个不同分片，稀疏分片场景下可回退到当前分片中的其他健康 Key）。请求体在入口缓冲一次以便在单 Key 失败时自动重试，并设置 `redirect: "manual"` 防止凭据随重定向泄露。
+- 每个 `KeyShardV2`：持久热池、单一环形游标按序发放、最小发放间隔、单 Key 持久化 429 冷却（指数退避，TTL 上限 24 小时）、定时补池与空库退避。游标分批写本地 SQLite，满池正常发放不读写 D1。
+- 状态一致性：DO 内部通过 `key_override` 表与 `membershipRevision` 防止并发 D1 补池或迟到的 Queue 事件覆盖管理员禁用/启用操作；即便 Queue 暂时不可用，本地已标记失效的 Key 也不会在重启后被重新发放。
+- D1 `keys`：导入（自动去重与格式校验）、启停（分片同步失败明确返回 503 与 `pending_shards`）及长期状态；状态变更经 Queue 异步写回 D1，并通过 `observed_at` 时间戳防旧事件回滚。
+- 多 Key 容错策略：
+  - `429`（限流）：仅对该 Key 写入单 Key 冷却（解析 `Retry-After` / `x-ratelimit-reset-*` 含复合时长如 `2m3s` 与 HTTP-date，并限制在 1 秒 ~ 24 小时之间，连续 429 指数退避），自动切换下一个健康 Key 重试。
+  - `insufficient_quota`（无论 429 还是 401/403）：将该 Key 标记为 `QUOTA` 并移出热池，自动切换下一个健康 Key 重试。
+  - 其他 `401` / `403`（含 `invalid_api_key`、`account_deactivated` 等）：将该 Key 标记为 `INVALID` 并移出热池，自动切换下一个健康 Key 重试。
+  - `5xx` / 网络异常：对该 Key 设置短时内存退避，自动切换下一个健康 Key 重试；其他 `4xx`（如 400）直接透传不重试。
+
+请独立限制对代理与管理入口的访问，不要提交真实凭据。
 
 ## 部署步骤
 
@@ -81,11 +78,12 @@ npm run deploy
 一次最多建议 1 万行（服务端会截断），建议客户端循环调用导完 100 万。
 
 ```bash
-curl -X POST "https://<your-worker>/admin/keys/import" \\
-  -H "Authorization: Bearer $ADMIN_TOKEN" \\
-  -H "Content-Type: text/plain" \\
+curl -X POST "https://<your-worker>/admin/keys/import" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: text/plain" \
   --data-binary @openai_keys.txt
 ```
+
 分批导入脚本：
 
 ```bash
@@ -104,8 +102,8 @@ done
 ### 2) 作为 OpenAI 代理使用
 
 ```bash
-curl "https://<your-worker>/v1/chat/completions" \\
-  -H "Content-Type: application/json" \\
+curl "https://<your-worker>/v1/chat/completions" \
+  -H "Content-Type: application/json" \
   -d '{
     "model": "gpt-4o-mini",
     "messages": [{"role":"user","content":"hi"}]
@@ -115,7 +113,7 @@ curl "https://<your-worker>/v1/chat/completions" \\
 ### 3) 查看统计
 
 ```bash
-curl "https://<your-worker>/admin/stats" \\
+curl "https://<your-worker>/admin/stats" \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
@@ -124,37 +122,42 @@ curl "https://<your-worker>/admin/stats" \\
 禁用（会同步通知 DO 立即移出热池）：
 
 ```bash
-curl -X POST "https://<your-worker>/admin/keys/disable" \\
-  -H "Authorization: Bearer $ADMIN_TOKEN" \\
-  -H "Content-Type: application/json" \\
+curl -X POST "https://<your-worker>/admin/keys/disable" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
   -d '{"key_ids":["<sha256hex>","<sha256hex>"]}'
 ```
 
 启用：
 
 ```bash
-curl -X POST "https://<your-worker>/admin/keys/enable" \\
-  -H "Authorization: Bearer $ADMIN_TOKEN" \\
-  -H "Content-Type: application/json" \\
+curl -X POST "https://<your-worker>/admin/keys/enable" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
   -d '{"key_ids":["<sha256hex>"]}'
 ```
 
 ## 可调参数（环境变量）
 
-以下都为可选（有默认值）：
+- `DEFAULT_RPM` 默认 3（单 Key 最小发放间隔）。
+- `EXPECTED_GLOBAL_RPS`、`SAFETY` 用于计算每片目标热池。
+- `MAX_POOL_SIZE` 默认/硬上限 2,000，限制新增热池成员的总数。历史超过此值的已存成员不会在升级时被删掉。
+- `MIN_POOL_SIZE`、`REFILL_BATCH`、`INITIAL_FILL` 默认 200。一次补库最多 12 页，空池缺货会自动退避。
+- `INITIAL_FILL_TIMEOUT_MS` 默认 3,000；到期先返回预热失败，补库可在后台继续。
 
-- `DEFAULT_RPM`（默认 3）
-- `EXPECTED_GLOBAL_RPS`（默认 2000）
-- `SAFETY`（默认 2.0）
-- `MIN_POOL_SIZE`（默认 300）
-- `REFILL_BATCH`（默认 200）
-- `INITIAL_FILL`（默认 200）
-- `INITIAL_FILL_TIMEOUT_MS`（默认 3000）
+## 升级检查
 
-## 注意事项
+1. 正式切换前建议先清空旧版 `key-events` 队列。旧消息没有 `observed_at` 时间戳，升级后会被忽略以防回滚新状态。
+2. DO 表自动从 v1 迁移至 v2（新增 `key_override` 表），仍使用 `KeyShardV2`，无需新增 D1 schema 或 Cloudflare 绑定；旧版未过期的单 Key 冷却记录继续生效。
+3. 管理员禁用/启用如遇部分分片同步失败，接口会明确返回 503 及 `pending_shards`，便于重试。
 
-- 该项目不会在日志中打印明文 key（只可能出现 key_id 前缀）
-- D1 仅存长期状态，不存分钟级冷却；冷却由 SQLite-backed DO 持久化
-- 当前版本使用 `KeyShardV2`（SQLite-backed DO），不兼容旧 `KeyShard` 的历史内存/存储状态
-- 如果你希望在高峰期进一步降低 429，通常优先调大 `EXPECTED_GLOBAL_RPS` / `SAFETY` 以提升 DO 热池目标
+## 离线验证
 
+在干净的本地副本里使用 Node 24：
+
+```sh
+npm test
+npm run --silent bench:rotation
+npm ci
+npm run test:worker
+```

@@ -3,7 +3,7 @@ import { badRequest, json } from "../lib/http.js";
 import { parseLines, splitBatches } from "../lib/batch.js";
 import { sha256Hex } from "../lib/crypto.js";
 import { extractShardFromKeyId } from "../lib/shard.js";
-import { durableAdminRemove } from "../lib/durable.js";
+import { durableAdminStatus } from "../lib/durable.js";
 
 export async function adminImportKeys(req, env) {
   if (req.method !== "POST") return badRequest("Use POST");
@@ -12,16 +12,19 @@ export async function adminImportKeys(req, env) {
   const keys = parseLines(body, { maxLines: 10_000 });
   if (keys.length === 0) return badRequest("No keys provided");
 
+  const valid = keys.filter(k => /^[!-~]{10,1024}$/.test(k));
+  const unique = [...new Set(valid)];
+  const rejected = keys.length - valid.length;
   const now = Date.now();
   const insertStmt = env.KEY_DB.prepare(
     "INSERT OR IGNORE INTO keys (key_id, key_plain, status, last_checked, last_error) VALUES (?, ?, ?, ?, ?)",
   );
 
   let inserted = 0;
-  let skipped = 0;
+  let skipped = keys.length - unique.length - rejected;
 
   // Hashing is CPU-expensive; keep batches small to stay within Worker limits.
-  for (const chunk of splitBatches(keys, 500)) {
+  for (const chunk of splitBatches(unique, 500)) {
     const statements = [];
     const hashed = await Promise.all(chunk.map((k) => sha256Hex(k)));
     for (let i = 0; i < chunk.length; i++) {
@@ -37,7 +40,7 @@ export async function adminImportKeys(req, env) {
     }
   }
 
-  return json({ received: keys.length, inserted, skipped });
+  return json({ received: keys.length, inserted, skipped, rejected });
 }
 
 export async function adminStats(_req, env) {
@@ -63,45 +66,42 @@ export async function adminEnableDisable(req, env, { status }) {
     return badRequest("Provide `keys` or `key_ids`");
   }
 
+  const input = (keyIdsIn?.length ? keyIdsIn : keysPlain) || [];
+  if (input.length > 10_000 || !input.every(k => typeof k === "string")) return badRequest("Invalid key list");
+  const normalized = [...new Set(input.map(k => k.trim()).filter(Boolean))];
+  const fromIds = Boolean(keyIdsIn?.length);
+  const keyIds = fromIds ? [...new Set(normalized.map(k => k.toLowerCase()))]
+    : await Promise.all(normalized.map(k => sha256Hex(k)));
+  if (keyIds.length === 0 || !keyIds.every(k => /^[0-9a-f]{64}$/.test(k))) return badRequest("Invalid key IDs");
+
   const now = Date.now();
-  let keyIds = [];
-  if (keyIdsIn && keyIdsIn.length > 0) {
-    keyIds = keyIdsIn.map((k) => String(k).trim().toLowerCase()).filter(Boolean);
-  } else {
-    const plain = keysPlain.map((k) => String(k).trim()).filter(Boolean);
-    const hashed = await Promise.all(plain.map((k) => sha256Hex(k)));
-    keyIds = hashed;
-  }
-
-  // Update D1.
-  const stmt = env.KEY_DB.prepare("UPDATE keys SET status=?, last_checked=?, last_error=? WHERE key_id=?");
+  const stmt = env.KEY_DB.prepare(`UPDATE keys SET status=?,
+    last_checked=MAX(COALESCE(last_checked, 0) + 1, ?), last_error=NULL
+    WHERE key_id=? RETURNING key_id, last_checked`);
+  let updated = 0;
+  const byShard = new Map();
   for (const chunk of splitBatches(keyIds, 500)) {
-    const statements = chunk.map((id) => stmt.bind(status, now, null, id));
-    await env.KEY_DB.batch(statements);
-  }
-
-  // For disable, remove immediately from DO rings to prevent further leases.
-  if (status === STATUS.INVALID) {
-    const byShard = new Map();
-    for (const id of keyIds) {
-      const shard = extractShardFromKeyId(id);
-      if (!shard) continue;
-      if (!byShard.has(shard)) byShard.set(shard, []);
-      byShard.get(shard).push(id);
+    const results = await env.KEY_DB.batch(chunk.map(id => stmt.bind(status, now, id)));
+    for (const res of results) {
+      for (const row of res.results || []) {
+        updated++;
+        const shard = extractShardFromKeyId(row.key_id);
+        if (!byShard.has(shard)) byShard.set(shard, []);
+        byShard.get(shard).push({ key_id: row.key_id, changed_at: row.last_checked });
+      }
     }
-
-    await Promise.all(
-      Array.from(byShard.entries()).map(async ([shard, ids]) => {
-        // Internal admin remove does not publish queue events (D1 already updated).
-        try {
-          await durableAdminRemove(env, shard, ids);
-        } catch {
-          // Best-effort: D1 is already updated; DO will eventually refill without these keys.
-        }
-      }),
-    );
   }
 
-  return json({ updated: keyIds.length, status });
+  // The D1 catalog is committed first. A failed shard sync is visible to
+  // the administrator instead of reporting a fully applied operation.
+  const pendingShards = (await Promise.all([...byShard].map(async ([shard, rows]) => {
+    try {
+      await durableAdminStatus(env, shard, rows, status === STATUS.INVALID);
+      return null;
+    } catch {
+      return shard;
+    }
+  }))).filter(Boolean);
+  return json({ updated, status, ...(pendingShards.length ? { pending_shards: pendingShards } : {}) },
+    { status: pendingShards.length ? 503 : 200 });
 }
-

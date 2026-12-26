@@ -12,4 +12,3 @@ export const EVENT_TYPE = {
   MARK_INVALID: "MARK_INVALID",
   MARK_QUOTA: "MARK_QUOTA",
 };
-
