@@ -46,6 +46,9 @@ export async function handleProxyRequest(req, env, ctx) {
     lastShard = shard;
 
     const upstream = await callUpstream(req, env, lease.key_plain, requestBody);
+    // Only the latest error response can be returned; release the previous
+    // one's body so a streamed error does not hold its connection open.
+    if (lastResponse && lastResponse !== upstream) void lastResponse.body?.cancel?.().catch(() => {});
     lastResponse = upstream;
 
     if (upstream.status === 429) {
@@ -106,6 +109,7 @@ export async function handleProxyRequest(req, env, ctx) {
       }).catch(() => {}));
     }
 
+    if (lastResponse && lastResponse !== upstream) void lastResponse.body?.cancel?.().catch(() => {});
     return upstream;
   }
 

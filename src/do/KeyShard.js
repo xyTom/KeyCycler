@@ -24,6 +24,8 @@ export class KeyShardV2 extends DurableObject {
     this.overrides = new Map();
     this.coolPersist = new Map(); // key_id -> { until_ms, streak, last_429_at }
     this.coolEphemeral = new Map(); // key_id -> until_ms
+    this.coolEphemeralSetAt = new Map(); // key_id -> when the current ephemeral deadline was established
+    this.promotions = new Map(); // key_id -> observed_at of the accepted UNKNOWN -> ACTIVE promotion
     this.cursorSeq = 0;
     this.cursorDirtyCount = 0;
     this.cursorLastFlush = 0;
@@ -94,6 +96,14 @@ export class KeyShardV2 extends DurableObject {
         )`);
         this._setMeta("schema_version", 2);
       }
+      if (version < 3) {
+        // Accepted promotion timestamps order later retirement reports the
+        // same way the queue consumer orders them against D1 last_checked.
+        this.sql.exec(`CREATE TABLE IF NOT EXISTS key_promotion (
+          key_id TEXT PRIMARY KEY, promoted_at INTEGER NOT NULL
+        )`);
+        this._setMeta("schema_version", 3);
+      }
     });
   }
 
@@ -108,6 +118,9 @@ export class KeyShardV2 extends DurableObject {
     }
     for (const row of this.sql.exec("SELECT key_id, changed_at, blocked FROM key_override")) {
       this.overrides.set(row.key_id, row);
+    }
+    for (const row of this.sql.exec("SELECT key_id, promoted_at FROM key_promotion")) {
+      this.promotions.set(row.key_id, row.promoted_at);
     }
     this._reloadRing();
     this.cursorSeq = this._getMetaInt("cursor_seq") ?? this._getMetaInt("cursor_active_seq") ?? 0;
@@ -169,7 +182,7 @@ export class KeyShardV2 extends DurableObject {
           (this.coolPersist.get(id)?.until_ms || 0) > now ||
           (this.coolEphemeral.get(id) || 0) > now) continue;
       this.cursorSeq = entry.seq;
-      this.coolEphemeral.set(id, now + this.cfg.minIntervalMs);
+      this._setEphemeralCooldown(id, now + this.cfg.minIntervalMs, now);
       if (++this.cursorDirtyCount >= CURSOR_FLUSH_EVERY ||
           now - this.cursorLastFlush >= CURSOR_FLUSH_INTERVAL_MS) this._checkpointCursor(now);
       return { key_id: id, key_plain: entry.key_plain, pool: entry.pool, leased_at: now };
@@ -326,13 +339,34 @@ export class KeyShardV2 extends DurableObject {
     }
   }
 
+  _setEphemeralCooldown(keyId, untilMs, setAt) {
+    const existing = this.coolEphemeral.get(keyId) || 0;
+    if (untilMs < existing) return; // Never shorten an outstanding ephemeral cooldown.
+    this.coolEphemeral.set(keyId, untilMs);
+    this.coolEphemeralSetAt.set(keyId, setAt);
+  }
+
+  _clearCooldownsBefore(keyId, changedAt) {
+    // A delayed admin sync must not erase cooldowns established after the
+    // admin change it carries (e.g. a 429 received after D1 committed it).
+    const persisted = this.coolPersist.get(keyId);
+    if (persisted && (persisted.last_429_at || 0) > changedAt) return;
+    const ephemeralUntil = this.coolEphemeral.get(keyId) || 0;
+    const keepEphemeral = ephemeralUntil > Date.now() && (this.coolEphemeralSetAt.get(keyId) || 0) > changedAt;
+    this.sql.exec("DELETE FROM cooldown WHERE key_id=?", keyId);
+    this.coolPersist.delete(keyId);
+    if (!keepEphemeral) {
+      this.coolEphemeral.delete(keyId);
+      this.coolEphemeralSetAt.delete(keyId);
+    }
+  }
+
   _writeOverride(keyId, changedAt, blocked) {
     this.sql.exec(
       "INSERT OR REPLACE INTO key_override (key_id, changed_at, blocked) VALUES (?, ?, ?)",
       keyId, changedAt, blocked ? 1 : 0,
     );
     if (blocked) this.sql.exec("DELETE FROM ring WHERE key_id=?", keyId);
-    this.sql.exec("DELETE FROM cooldown WHERE key_id=?", keyId);
   }
 
   _applyOverrides(rows, blocked) {
@@ -352,8 +386,14 @@ export class KeyShardV2 extends DurableObject {
     this.nextRefillAt = 0;
     for (const row of applied) {
       this.overrides.set(row.key_id, row);
-      this.coolPersist.delete(row.key_id);
-      this.coolEphemeral.delete(row.key_id);
+      if (row.blocked) {
+        this.sql.exec("DELETE FROM cooldown WHERE key_id=?", row.key_id);
+        this.coolPersist.delete(row.key_id);
+        this.coolEphemeral.delete(row.key_id);
+        this.coolEphemeralSetAt.delete(row.key_id);
+      } else {
+        this._clearCooldownsBefore(row.key_id, row.changed_at);
+      }
     }
     if (blocked) this._reloadRing();
     return applied.length;
@@ -372,6 +412,9 @@ export class KeyShardV2 extends DurableObject {
       if (entry.pool === "unknown") {
         this.sql.exec("UPDATE ring SET pool='active' WHERE key_id=?", keyId);
         entry.pool = "active"; // Same sequence; do not add a second slot.
+        const promotedAt = Math.max(this.promotions.get(keyId) || 0, data.observed_at);
+        this.promotions.set(keyId, promotedAt);
+        this.sql.exec("INSERT OR REPLACE INTO key_promotion (key_id, promoted_at) VALUES (?, ?)", keyId, promotedAt);
         event = { type: EVENT_TYPE.PROMOTE_ACTIVE };
       }
     } else if (data.outcome === "RATE_LIMIT") {
@@ -383,18 +426,21 @@ export class KeyShardV2 extends DurableObject {
         ? data.ttl_ms
         : 30_000 + Math.floor(Math.random() * 90_000);
       const ttlMs = clamp(rawTtl, MIN_RATE_LIMIT_TTL_MS, 300_000);
-      this.coolEphemeral.set(keyId, Date.now() + ttlMs);
+      const now = Date.now();
+      // Keep the later deadline so a short error backoff never cuts short the
+      // RPM minimum interval recorded when the key was leased.
+      this._setEphemeralCooldown(keyId, now + ttlMs, now);
       return json({ ok: true });
-    } else if (data.outcome === "QUOTA") {
+    } else if (data.outcome === "QUOTA" || data.outcome === "INVALID") {
+      // D1 accepts a retirement only when last_checked < observed_at. An
+      // accepted promotion wrote last_checked = promoted_at, so a retirement
+      // observed at or before that promotion is stale here as well.
+      if ((this.promotions.get(keyId) || 0) >= data.observed_at) return json({ ok: true });
       if (this._applyOverrides([{ key_id: keyId, changed_at: data.observed_at }], true)) {
-        const lastError = typeof data.error_code === "string" && data.error_code ? data.error_code : "insufficient_quota";
-        event = { type: EVENT_TYPE.MARK_QUOTA, last_error: lastError };
-        await this._wakeForRefill();
-      }
-    } else if (data.outcome === "INVALID") {
-      if (this._applyOverrides([{ key_id: keyId, changed_at: data.observed_at }], true)) {
-        const lastError = typeof data.error_code === "string" && data.error_code ? data.error_code : "unknown_auth_error";
-        event = { type: EVENT_TYPE.MARK_INVALID, last_error: lastError };
+        const quota = data.outcome === "QUOTA";
+        const fallback = quota ? "insufficient_quota" : "unknown_auth_error";
+        const lastError = typeof data.error_code === "string" && data.error_code ? data.error_code : fallback;
+        event = { type: quota ? EVENT_TYPE.MARK_QUOTA : EVENT_TYPE.MARK_INVALID, last_error: lastError };
         await this._wakeForRefill();
       }
     } else {

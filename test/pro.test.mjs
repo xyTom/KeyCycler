@@ -349,3 +349,162 @@ test("oversized 401 error document is returned intact when no healthy keys remai
   assert.equal(h.events[0]?.type, "MARK_INVALID");
   assert.equal(h.events[0]?.last_error, "unknown_auth_error");
 });
+
+test("stale INVALID/QUOTA reports cannot block a key promoted by a newer lease", async () => {
+  for (const outcome of ["INVALID", "QUOTA"]) {
+    const d1 = createD1();
+    d1.seed(1, { status: () => "UNKNOWN" });
+    const h = await harness({ d1, bindings: pool(1) });
+    const older = (await take(h, 1))[0];
+    const newer = (await take(h, 1))[0];
+    assert.equal(older.key_id, newer.key_id);
+    assert.ok(newer.leased_at > older.leased_at);
+    assert.equal((await h.doFetch(SHARD, "/report", {
+      key_id: newer.key_id, outcome: "PROMOTE_OK", observed_at: newer.leased_at,
+    })).status, 200);
+    await h.drain();
+    assert.equal(d1.db.prepare("SELECT status FROM keys").get().status, "ACTIVE");
+
+    // The older lease fails later; D1 rejects it, and so must the shard.
+    await h.doFetch(SHARD, "/report", {
+      key_id: older.key_id, outcome, observed_at: older.leased_at, error_code: "invalid_api_key",
+    });
+    await h.drain();
+    assert.equal(d1.db.prepare("SELECT status FROM keys").get().status, "ACTIVE");
+    h.drop(SHARD); // The promotion timestamp is durable.
+    assert.equal((await take(h, 1))[0].key_id, older.key_id);
+
+    // A retirement observed after the promotion is still applied.
+    const latest = (await take(h, 1))[0];
+    await h.doFetch(SHARD, "/report", {
+      key_id: latest.key_id, outcome, observed_at: latest.leased_at, error_code: "invalid_api_key",
+    });
+    await h.drain();
+    assert.equal(d1.db.prepare("SELECT status FROM keys").get().status, outcome);
+    h.clock.advance(21_000);
+    assert.equal((await lease(h)).status, 503);
+  }
+});
+
+test("delayed admin enable keeps an upstream cooldown established after its changed_at", async () => {
+  const d1 = createD1();
+  d1.seed(1, { status: () => "ACTIVE" });
+  const h = await harness({ d1, bindings: pool(1) });
+  const token = (await take(h, 1))[0];
+  h.clock.advance(1_000);
+  // D1 commits the enable, but the shard synchronization is delayed.
+  h.control.deny = (name, url) => name === SHARD && new URL(url).pathname === "/admin/status";
+  assert.equal((await admin(h, "enable", [token.key_id])).status, 503);
+  h.control.deny = null;
+  const changedAt = d1.db.prepare("SELECT last_checked FROM keys").get().last_checked;
+
+  // A 429 lands after D1 committed the enable but before the shard sync arrives.
+  h.clock.advance(1_000);
+  await h.doFetch(SHARD, "/report", {
+    key_id: token.key_id, outcome: "RATE_LIMIT", observed_at: token.leased_at, ttl_ms: 120_000,
+  });
+  const before = h.local(SHARD).storage.db.prepare("SELECT until_ms FROM cooldown WHERE key_id=?").get(token.key_id);
+  assert.ok(before.until_ms > h.clock.now + 100_000);
+
+  assert.equal((await h.doFetch(SHARD, "/admin/status", {
+    rows: [{ key_id: token.key_id, changed_at: changedAt }], blocked: false,
+  })).status, 200);
+  const after = h.local(SHARD).storage.db.prepare("SELECT until_ms FROM cooldown WHERE key_id=?").get(token.key_id);
+  assert.equal(after?.until_ms, before.until_ms);
+  h.clock.advance(21_000);
+  assert.equal((await lease(h)).status, 503);
+  h.clock.advance(120_000);
+  assert.equal((await lease(h)).status, 200);
+
+  // An enable newer than the cooldown still clears it.
+  const d2 = createD1();
+  d2.seed(1, { status: () => "ACTIVE" });
+  const h2 = await harness({ d1: d2, bindings: pool(1) });
+  const t2 = (await take(h2, 1))[0];
+  await h2.doFetch(SHARD, "/report", {
+    key_id: t2.key_id, outcome: "RATE_LIMIT", observed_at: t2.leased_at, ttl_ms: 120_000,
+  });
+  h2.clock.advance(1_000);
+  assert.equal((await admin(h2, "enable", [t2.key_id])).status, 200);
+  h2.clock.advance(21_000);
+  assert.equal((await lease(h2)).status, 200);
+});
+
+test("error backoff never shortens the configured RPM minimum interval", async () => {
+  const d1 = createD1();
+  d1.seed(1, { status: () => "ACTIVE" });
+  const h = await harness({ d1, bindings: pool(1, { DEFAULT_RPM: "1" }) });
+  const first = await lease(h);
+  assert.equal(first.status, 200);
+  const token = await first.json();
+  await h.doFetch(SHARD, "/report", {
+    key_id: token.key_id, outcome: "ERROR", observed_at: token.leased_at, ttl_ms: 30_000,
+  });
+  h.clock.advance(31_000);
+  assert.equal((await lease(h)).status, 503); // 60s RPM interval still in force
+  h.clock.advance(30_000);
+  assert.equal((await lease(h)).status, 200);
+});
+
+test("5xx failover cancels the replaced upstream error body and returns the latest one", async () => {
+  const d1 = createD1();
+  d1.seed(3, { status: () => "ACTIVE" });
+  const cancelled = [];
+  const errorResponse = (label, status) => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode(label)); },
+    cancel() { cancelled.push(label); },
+  }), { status });
+  let n = 0;
+  const h = await harness({ d1, bindings: pool(3), responder: () => {
+    n++;
+    return n < 3 ? errorResponse("err" + n, 502) : new Response("err3", { status: 503 });
+  }});
+  const resp = await h.fetch();
+  assert.equal(h.calls.length, 3);
+  assert.equal(resp.status, 503);
+  assert.deepEqual(cancelled.sort(), ["err1", "err2"]);
+  assert.equal(await resp.text(), "err3");
+
+  const d2 = createD1();
+  d2.seed(2, { status: () => "ACTIVE" });
+  const cancelled2 = [];
+  const h2 = await harness({ d1: d2, bindings: pool(2), responder: (_url, init) => {
+    if (init.headers.get("authorization") === "Bearer fixture-only-00-1") {
+      return new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new TextEncoder().encode("bad")); },
+        cancel() { cancelled2.push("bad"); },
+      }), { status: 502 });
+    }
+    return Response.json({ ok: true });
+  }});
+  const ok = await h2.fetch();
+  assert.equal(ok.status, 200);
+  assert.deepEqual(cancelled2, ["bad"]);
+});
+
+test("stalled JSON error body inspection times out and falls back to status handling", async () => {
+  const d1 = createD1();
+  d1.seed(2, { status: () => "ACTIVE" });
+  let cloneCancelled = false;
+  const h = await harness({ d1, bindings: pool(2), responder: (_url, init) => {
+    if (init.headers.get("authorization") === "Bearer fixture-only-00-1") {
+      const stream = new ReadableStream({
+        start(controller) { controller.enqueue(new TextEncoder().encode('{"error":{"code":"insufficient')); },
+        cancel() { cloneCancelled = true; },
+      });
+      return new Response(stream, { status: 429, headers: { "content-type": "application/json" } });
+    }
+    return Response.json({ ok: true });
+  }});
+  const started = Date.now();
+  const resp = await h.fetch();
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 10_000, "inspection should be bounded, took " + elapsed);
+  assert.equal(resp.status, 200);
+  assert.equal(h.calls.length, 2);
+  assert.equal(cloneCancelled, true);
+  // Fallback classification treats the 429 as a rate limit, not quota.
+  assert.equal(h.events.length, 0);
+  const cd = h.local(SHARD).storage.db.prepare("SELECT until_ms FROM cooldown WHERE key_id=?").get(KEY_ID(1));
+  assert.ok(cd && cd.until_ms > epoch);
+});
