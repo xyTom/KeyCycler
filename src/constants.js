@@ -13,3 +13,6 @@ export const EVENT_TYPE = {
   MARK_QUOTA: "MARK_QUOTA",
 };
 
+
+// The current import format has no verified upstream quota domains.
+export const PROXY_QUOTA_GATE = "proxy-shared-quota-v1";

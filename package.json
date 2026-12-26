@@ -4,6 +4,9 @@
   "description": "API Key Cycler with Cloudflare Workers KV",
   "main": "src/worker.js",
   "scripts": {
+    "test": "node --experimental-vm-modules --test test/pro.test.mjs",
+    "bench:rotation": "node --experimental-vm-modules test/rotation-bench.mjs",
+    "test:worker": "node test/local-worker-smoke.mjs",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "d1:create": "wrangler d1 create keycycler",

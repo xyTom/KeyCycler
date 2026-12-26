@@ -1,242 +1,141 @@
 import { DurableObject } from "cloudflare:workers";
 
-import { EVENT_TYPE, SHARD_COUNT, STATUS } from "../constants.js";
+import { EVENT_TYPE, PROXY_QUOTA_GATE, SHARD_COUNT, STATUS } from "../constants.js";
 import { badRequest, json } from "../lib/http.js";
-import { isValidHex2, shardUpperBound } from "../lib/shard.js";
 import { clamp } from "../lib/rate_limit.js";
+import { isValidHex2, shardUpperBound } from "../lib/shard.js";
 
-// ============================================================================
-// Configuration Constants
-// ============================================================================
-const CURSOR_FLUSH_EVERY = 64; // Checkpoint cursor every N leases
-const CURSOR_FLUSH_INTERVAL_MS = 1000; // Or flush if >1s since last flush
-const COOL_BATCH_DELETE_SIZE = 64; // Batch delete expired cooldowns
-const MAX_POOL_SIZE = 2000; // Memory ring hard limit (SQL can store more)
-
-function safeLogShard(shard) {
-  return isValidHex2(shard) ? shard : "??";
-}
+const CURSOR_FLUSH_EVERY = 64;
+const CURSOR_FLUSH_INTERVAL_MS = 1000;
+const REFILL_INTERVAL_MS = 300_000;
+const REFILL_ERROR_RETRY_MS = 30_000;
+const MAX_POOL_SIZE = 2000;
+const MAX_REFILL_PAGES = 12;
+const KEY_ID = /^[0-9a-f]{64}$/;
+const REFILL_CURSOR = "refill_cursor_eligible_v2";
 
 export class KeyShardV2 extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
 
-    // Memory state
-    this.ringActive = []; // { seq, key_id, key_plain }[]
-    this.ringUnknown = [];
-    this.activeSet = new Set();
-    this.unknownSet = new Set();
+    this.isQuotaGate = ctx.id.toString() === env.KEY_SHARD.idFromName(PROXY_QUOTA_GATE).toString();
+    if (this.isQuotaGate) {
+      ctx.blockConcurrencyWhile(async () => {
+        this.sql.exec("CREATE TABLE IF NOT EXISTS quota_gate (id INTEGER PRIMARY KEY, until_ms INTEGER NOT NULL)");
+        this.pauseUntil = this.sql.exec("SELECT until_ms FROM quota_gate WHERE id=1").toArray()[0]?.until_ms ?? 0;
+      });
+      return;
+    }
 
-    // Persisted cooldowns (429)
-    this.coolPersist = {}; // key_id -> { until_ms, streak, last_429_at }
-    // Ephemeral min-interval cooldowns (not persisted)
-    this.coolEphemeral = new Map(); // key_id -> until_ms
-    // Pending expired cooldowns for batch deletion
-    this.coolExpiredPending = [];
-
-    // Cursor state (seq-based)
-    this.cursorActiveSeq = 0;
-    this.cursorUnknownSeq = 0;
+    this.cfg = this._loadConfig(env);
+    this.ring = [];
+    this.byId = new Map();
+    this.overrides = new Map();
+    this.coolPersist = new Map(); // Unexpired pre-upgrade exclusions only.
+    this.coolEphemeral = new Map();
+    this.cursorSeq = 0;
     this.cursorDirtyCount = 0;
     this.cursorLastFlush = 0;
-
+    this.refillInFlight = null;
+    this.nextRefillAt = 0;
+    this.membershipRevision = 0;
     this.shard = null;
     this.lower = null;
     this.upper = null;
 
-    this.refillInFlight = null;
-
-    this.cfg = this._loadConfig(env);
-
-    // Initialize synchronously within blockConcurrencyWhile
-    this.ctx.blockConcurrencyWhile(async () => {
+    ctx.blockConcurrencyWhile(async () => {
       this._ensureSchema();
       this._loadFromSQL();
-
-      try {
-        await this._ensureAlarmScheduled();
-      } catch (e) {
-        console.error(`[shard-${safeLogShard(this.shard)}] init alarm failed:`, e?.message || e);
-      }
+      await this._scheduleAlarm(Date.now() + REFILL_INTERVAL_MS + Math.floor(Math.random() * 60_000));
     });
+  }
+
+  get sql() {
+    return this.ctx.storage.sql;
   }
 
   _loadConfig(env) {
-    const defaultRpm = parseInt(env.DEFAULT_RPM || "3", 10) || 3;
-    const minIntervalMs = Math.ceil(60_000 / Math.max(defaultRpm, 1));
-
-    const expectedGlobalRps = parseFloat(env.EXPECTED_GLOBAL_RPS || "2000") || 2000;
-    const safety = parseFloat(env.SAFETY || "2.0") || 2.0;
-    const expectedShardRps = expectedGlobalRps / SHARD_COUNT;
-    const target = Math.ceil(expectedShardRps * (minIntervalMs / 1000) * safety);
-
-    // With SQLite we can store more keys, but memory is still limited
-    const maxPoolSizeRaw = parseInt(env.MAX_POOL_SIZE || "2000", 10) || 2000;
-    const effectiveMaxPoolSize = Math.min(maxPoolSizeRaw, MAX_POOL_SIZE);
-    const minPoolSizeRaw = parseInt(env.MIN_POOL_SIZE || "200", 10) || 200;
-    const refillBatchRaw = parseInt(env.REFILL_BATCH || "200", 10) || 200;
-    const initialFillRaw = parseInt(env.INITIAL_FILL || "200", 10) || 200;
-
+    const minIntervalMs = Math.ceil(60_000 / Math.max(parseInt(env.DEFAULT_RPM || "3", 10) || 3, 1));
+    const expectedGlobalRps = Math.max(1, parseFloat(env.EXPECTED_GLOBAL_RPS || "2000") || 2000);
+    const safety = Math.max(1, parseFloat(env.SAFETY || "2.0") || 2.0);
+    const target = Math.ceil((expectedGlobalRps / SHARD_COUNT) * (minIntervalMs / 1000) * safety);
+    const cap = clamp(parseInt(env.MAX_POOL_SIZE || "2000", 10) || 2000, 1, MAX_POOL_SIZE);
     return {
-      defaultRpm,
+      cap,
       minIntervalMs,
-      maxScan: 200,
-
-      maxPoolSize: effectiveMaxPoolSize,
-      targetHotPoolSize: clamp(target, 200, effectiveMaxPoolSize),
-      minPoolSize: clamp(minPoolSizeRaw, 1, effectiveMaxPoolSize),
-      refillBatch: clamp(refillBatchRaw, 1, effectiveMaxPoolSize),
-      initialFill: clamp(initialFillRaw, 1, effectiveMaxPoolSize),
-      initialFillTimeoutMs: parseInt(env.INITIAL_FILL_TIMEOUT_MS || "3000", 10) || 3000,
-
-      streakDecayMs: 5 * 60_000,
-      unknownMaxStreak: 6,
-      activeMaxStreak: 3,
-      unknownCapMs: 30 * 60_000,
-      activeCapMs: 10 * 60_000,
+      target: Math.max(clamp(target, 200, cap), clamp(parseInt(env.MIN_POOL_SIZE || "200", 10) || 200, 1, cap)),
+      refillBatch: clamp(parseInt(env.REFILL_BATCH || "200", 10) || 200, 1, cap),
+      initialFill: clamp(parseInt(env.INITIAL_FILL || "200", 10) || 200, 1, cap),
+      initialFillTimeoutMs: Math.max(1, parseInt(env.INITIAL_FILL_TIMEOUT_MS || "3000", 10) || 3000),
     };
   }
 
-  // ============================================================================
-  // Schema Management (meta.schema_version)
-  // ============================================================================
   _ensureSchema() {
+    // Reuse the existing ring and key IDs. The extra table protects a shard
+    // against old refill pages and queue outages after local invalidation.
     this.ctx.storage.transactionSync(() => {
-      // Create meta table first so schema version reads/writes are always safe.
-      this.ctx.storage.sql.exec(`
-        CREATE TABLE IF NOT EXISTS meta (
-          key TEXT PRIMARY KEY,
-          value TEXT
-        )
-      `);
-
-      const versionRow = this.ctx.storage.sql
-        .exec("SELECT value FROM meta WHERE key = 'schema_version'")
-        .toArray()[0];
-      const parsed = Number.parseInt(versionRow?.value ?? "0", 10);
-      const version = Number.isFinite(parsed) ? parsed : 0;
-
+      this.sql.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)");
+      const version = this._getMetaInt("schema_version") ?? 0;
       if (version < 1) {
-        this.ctx.storage.sql.exec(`
-          CREATE TABLE IF NOT EXISTS ring (
-            seq INTEGER PRIMARY KEY AUTOINCREMENT,
-            key_id TEXT UNIQUE NOT NULL,
-            key_plain TEXT NOT NULL,
-            pool TEXT NOT NULL CHECK(pool IN ('active', 'unknown'))
-          )
-        `);
-        this.ctx.storage.sql.exec(`
-          CREATE TABLE IF NOT EXISTS cooldown (
-            key_id TEXT PRIMARY KEY,
-            until_ms INTEGER NOT NULL,
-            streak INTEGER NOT NULL DEFAULT 0,
-            last_429_at INTEGER NOT NULL
-          )
-        `);
-        this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS idx_cooldown_until ON cooldown(until_ms)");
-        this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS idx_ring_pool_seq ON ring(pool, seq)");
-        this.ctx.storage.sql.exec(
-          "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '1')",
-        );
+        this.sql.exec(`CREATE TABLE IF NOT EXISTS ring (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          key_id TEXT UNIQUE NOT NULL,
+          key_plain TEXT NOT NULL,
+          pool TEXT NOT NULL CHECK(pool IN ('active', 'unknown'))
+        )`);
+        this.sql.exec(`CREATE TABLE IF NOT EXISTS cooldown (
+          key_id TEXT PRIMARY KEY,
+          until_ms INTEGER NOT NULL,
+          streak INTEGER NOT NULL DEFAULT 0,
+          last_429_at INTEGER NOT NULL
+        )`);
+        this.sql.exec("CREATE INDEX IF NOT EXISTS idx_cooldown_until ON cooldown(until_ms)");
+        this.sql.exec("CREATE INDEX IF NOT EXISTS idx_ring_pool_seq ON ring(pool, seq)");
+      }
+      if (version < 2) {
+        this.sql.exec(`CREATE TABLE IF NOT EXISTS key_override (
+          key_id TEXT PRIMARY KEY, changed_at INTEGER NOT NULL, blocked INTEGER NOT NULL
+        )`);
+        this._setMeta("schema_version", 2);
       }
     });
-
-    // Future migrations: if (version < 2) { ... update schema_version to 2; }
   }
 
-  // ============================================================================
-  // SQL Loading
-  // ============================================================================
   _loadFromSQL() {
     const now = Date.now();
-
-    // Load rings with MAX_POOL_SIZE limit
-    this.ringActive = this.ctx.storage.sql
-      .exec("SELECT seq, key_id, key_plain FROM ring WHERE pool='active' ORDER BY seq LIMIT ?", this.cfg.maxPoolSize)
-      .toArray();
-    this.ringUnknown = this.ctx.storage.sql
-      .exec("SELECT seq, key_id, key_plain FROM ring WHERE pool='unknown' ORDER BY seq LIMIT ?", this.cfg.maxPoolSize)
-      .toArray();
-
-    // Load unexpired cooldowns
-    const coolRows = this.ctx.storage.sql
-      .exec("SELECT key_id, until_ms, streak, last_429_at FROM cooldown WHERE until_ms > ?", now)
-      .toArray();
-    this.coolPersist = {};
-    for (const row of coolRows) {
-      this.coolPersist[row.key_id] = {
-        until_ms: row.until_ms,
-        streak: row.streak,
-        last_429_at: row.last_429_at,
-      };
+    for (const row of this.sql.exec("SELECT key_id, until_ms FROM cooldown WHERE until_ms > ?", now)) {
+      this.coolPersist.set(row.key_id, row.until_ms);
     }
+    for (const row of this.sql.exec("SELECT key_id, changed_at, blocked FROM key_override")) {
+      this.overrides.set(row.key_id, row);
+    }
+    this._reloadRing();
+    this.cursorSeq = this._getMetaInt("cursor_seq") ?? this._getMetaInt("cursor_active_seq") ?? 0;
+    this.nextRefillAt = this._getMetaInt("refill_after_ms") ?? 0;
+    this.cursorLastFlush = now;
 
-    // Load cursors
-    this.cursorActiveSeq = this._getMetaInt("cursor_active_seq") ?? 0;
-    this.cursorUnknownSeq = this._getMetaInt("cursor_unknown_seq") ?? 0;
-
-    // Load shard
     const shard = this._getMeta("shard");
     if (isValidHex2(shard)) this._setShard(shard);
-
-    this._rebuildSets();
-    this._validateCursors();
-
-    // Reset flush tracking
-    this.cursorDirtyCount = 0;
-    this.cursorLastFlush = now;
   }
 
-  // ============================================================================
-  // Cursor Validation
-  // ============================================================================
-  _validateCursors() {
-    // If cursorActiveSeq doesn't exist in ring, reset to min seq - 1
-    if (this.ringActive.length > 0) {
-      const seqs = this.ringActive.map((r) => r.seq);
-      if (!seqs.includes(this.cursorActiveSeq)) {
-        this.cursorActiveSeq = Math.min(...seqs) - 1;
-      }
-    } else {
-      this.cursorActiveSeq = 0;
-    }
-
-    // Same for unknown ring
-    if (this.ringUnknown.length > 0) {
-      const seqs = this.ringUnknown.map((r) => r.seq);
-      if (!seqs.includes(this.cursorUnknownSeq)) {
-        this.cursorUnknownSeq = Math.min(...seqs) - 1;
-      }
-    } else {
-      this.cursorUnknownSeq = 0;
-    }
+  _reloadRing() {
+    // Old versions could hold up to one cap per status. Keep existing rows
+    // eligible; apply the new total cap only to future additions.
+    this.ring = this.sql.exec("SELECT seq, key_id, key_plain, pool FROM ring ORDER BY seq").toArray();
+    this.byId = new Map(this.ring.map(row => [row.key_id, row]));
   }
 
-  // ============================================================================
-  // Meta Helpers
-  // ============================================================================
   _getMeta(key) {
-    const row = this.ctx.storage.sql.exec("SELECT value FROM meta WHERE key = ?", key).toArray()[0];
-    return row?.value ?? null;
+    return this.sql.exec("SELECT value FROM meta WHERE key=?", key).toArray()[0]?.value ?? null;
   }
 
   _getMetaInt(key) {
-    const v = this._getMeta(key);
-    if (v == null) return null;
-    const n = parseInt(v, 10);
-    return Number.isFinite(n) ? n : null;
+    const value = this._getMeta(key);
+    return value == null ? null : Number.parseInt(value, 10) || 0;
   }
 
   _setMeta(key, value) {
-    this.ctx.storage.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", key, String(value));
-  }
-
-  // ============================================================================
-  // Set Helpers
-  // ============================================================================
-  _rebuildSets() {
-    this.activeSet = new Set(this.ringActive.map((r) => r.key_id));
-    this.unknownSet = new Set(this.ringUnknown.map((r) => r.key_id));
+    this.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", key, String(value));
   }
 
   _setShard(shard) {
@@ -245,487 +144,262 @@ export class KeyShardV2 extends DurableObject {
     this.upper = shardUpperBound(shard);
   }
 
-  // ============================================================================
-  // Cursor Checkpoint
-  // ============================================================================
-  _maybePersistCursor(nowMs) {
-    this.cursorDirtyCount++;
+  _checkpointCursor(now) {
+    this._setMeta("cursor_seq", this.cursorSeq);
+    this.cursorLastFlush = now;
+    this.cursorDirtyCount = 0;
+  }
 
-    if (
-      this.cursorDirtyCount >= CURSOR_FLUSH_EVERY ||
-      nowMs - this.cursorLastFlush >= CURSOR_FLUSH_INTERVAL_MS
-    ) {
-      this._flushCursors();
-      this.cursorDirtyCount = 0;
-      this.cursorLastFlush = nowMs;
+  _lease(now) {
+    const ring = this.ring;
+    if (!ring.length) return null;
+
+    // The cursor is a boundary, even if the last leased row was removed.
+    let low = 0;
+    let high = ring.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (ring[mid].seq <= this.cursorSeq) low = mid + 1;
+      else high = mid;
     }
-  }
-
-  _flushCursors() {
-    this.ctx.storage.transactionSync(() => {
-      this._setMeta("cursor_active_seq", this.cursorActiveSeq);
-      this._setMeta("cursor_unknown_seq", this.cursorUnknownSeq);
-    });
-  }
-
-  // ============================================================================
-  // Cooldown Helpers
-  // ============================================================================
-  _setEphemeralCooldown(keyId, untilMs) {
-    const prev = this.coolEphemeral.get(keyId) || 0;
-    if (untilMs > prev) this.coolEphemeral.set(keyId, untilMs);
-  }
-
-  _isCooling(keyId, nowMs) {
-    // Check ephemeral (min-interval) first
-    const eph = this.coolEphemeral.get(keyId);
-    if (eph && eph > nowMs) return true;
-    if (eph && eph <= nowMs) this.coolEphemeral.delete(keyId);
-
-    // Check persisted (429)
-    const persisted = this.coolPersist[keyId];
-    if (!persisted) return false;
-
-    if (persisted.until_ms > nowMs) return true;
-
-    // Expired - add to pending batch delete
-    delete this.coolPersist[keyId];
-    this.coolExpiredPending.push(keyId);
-
-    // Batch delete when threshold reached
-    if (this.coolExpiredPending.length >= COOL_BATCH_DELETE_SIZE) {
-      this._flushExpiredCooldowns();
+    for (let i = 0; i < ring.length; i++) {
+      const entry = ring[(low + i) % ring.length];
+      const id = entry.key_id;
+      if (this.overrides.get(id)?.blocked ||
+          (this.coolPersist.get(id) || 0) > now ||
+          (this.coolEphemeral.get(id) || 0) > now) continue;
+      this.cursorSeq = entry.seq;
+      this.coolEphemeral.set(id, now + this.cfg.minIntervalMs);
+      if (++this.cursorDirtyCount >= CURSOR_FLUSH_EVERY ||
+          now - this.cursorLastFlush >= CURSOR_FLUSH_INTERVAL_MS) this._checkpointCursor(now);
+      return { key_id: id, key_plain: entry.key_plain, pool: entry.pool, leased_at: now };
     }
-
-    return false;
+    return null;
   }
 
-  _flushExpiredCooldowns() {
-    if (this.coolExpiredPending.length === 0) return;
-
-    const ids = this.coolExpiredPending.splice(0);
-    this.ctx.storage.transactionSync(() => {
-      for (const keyId of ids) {
-        this.ctx.storage.sql.exec("DELETE FROM cooldown WHERE key_id = ?", keyId);
-      }
-    });
+  _scheduleRefillNoEarlierThan(at) {
+    this.nextRefillAt = at;
+    this._setMeta("refill_after_ms", at);
   }
 
-  // ============================================================================
-  // Lease Logic (Memory + Cursor Checkpoint)
-  // ============================================================================
-  _pickFromRing(ring, pool, nowMs) {
-    if (ring.length === 0) return null;
-
-    const cursorSeq = pool === "active" ? this.cursorActiveSeq : this.cursorUnknownSeq;
-
-    // Find from after cursor
-    for (const entry of ring) {
-      if (entry.seq <= cursorSeq) continue;
-      if (this._isCooling(entry.key_id, nowMs)) continue;
-
-      // Found - update memory cursor
-      if (pool === "active") this.cursorActiveSeq = entry.seq;
-      else this.cursorUnknownSeq = entry.seq;
-
-      // Checkpoint cursor (not every time)
-      this._maybePersistCursor(nowMs);
-
-      // Set min-interval cooldown (memory only)
-      this._setEphemeralCooldown(entry.key_id, nowMs + this.cfg.minIntervalMs);
-
-      return entry;
-    }
-
-    // Wrap around: search from beginning
-    for (const entry of ring) {
-      if (this._isCooling(entry.key_id, nowMs)) continue;
-
-      if (pool === "active") this.cursorActiveSeq = entry.seq;
-      else this.cursorUnknownSeq = entry.seq;
-
-      this._maybePersistCursor(nowMs);
-      this._setEphemeralCooldown(entry.key_id, nowMs + this.cfg.minIntervalMs);
-      return entry;
-    }
-
-    return null; // All cooling
-  }
-
-  // ============================================================================
-  // Cooldown Handling (429)
-  // ============================================================================
-  _handleRateLimit(keyId, pool, ttlMs, nowMs) {
-    // Calculate streak
-    const existing = this.coolPersist[keyId] || { streak: 0, last_429_at: 0 };
-    let streak = existing.streak;
-    if (nowMs - existing.last_429_at > this.cfg.streakDecayMs) streak = 0;
-
-    const isUnknown = pool === "unknown";
-    const maxStreak = isUnknown ? this.cfg.unknownMaxStreak : this.cfg.activeMaxStreak;
-    const capMs = isUnknown ? this.cfg.unknownCapMs : this.cfg.activeCapMs;
-    streak = Math.min(streak, maxStreak);
-
-    ttlMs = ttlMs * Math.pow(2, streak);
-    ttlMs = Math.min(ttlMs, capMs);
-    ttlMs += Math.floor(ttlMs * 0.1 * Math.random()); // jitter
-
-    const entry = {
-      until_ms: nowMs + ttlMs,
-      streak: Math.min(streak + 1, maxStreak),
-      last_429_at: nowMs,
-    };
-
-    // Update memory
-    this.coolPersist[keyId] = entry;
-
-    // Sync write to SQL
-    this.ctx.storage.sql.exec(
-      "INSERT OR REPLACE INTO cooldown (key_id, until_ms, streak, last_429_at) VALUES (?, ?, ?, ?)",
-      keyId,
-      entry.until_ms,
-      entry.streak,
-      entry.last_429_at,
-    );
-  }
-
-  // ============================================================================
-  // Refill from D1
-  // ============================================================================
-  async _initialFillTimeboxed() {
+  _fill(minTotal) {
+    if (!this.shard || this.ring.length >= minTotal || Date.now() < this.nextRefillAt) return Promise.resolve();
     if (!this.refillInFlight) {
-      const doFill = async () => {
-        await this._refillToAtLeast(this.cfg.initialFill);
-      };
-
-      this.refillInFlight = doFill().finally(() => {
-        this.refillInFlight = null;
-      });
+      this.refillInFlight = this._refillToAtLeast(minTotal)
+        .catch(error => {
+          this._scheduleRefillNoEarlierThan(Date.now() + REFILL_ERROR_RETRY_MS);
+          throw error;
+        })
+        .finally(() => { this.refillInFlight = null; });
     }
-
-    const timeout = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error("initial_fill_timeout")), this.cfg.initialFillTimeoutMs),
-    );
-    return Promise.race([this.refillInFlight, timeout]);
+    return this.refillInFlight;
   }
 
-  async _refillToAtLeast(minTotal) {
-    const total = this.ringActive.length + this.ringUnknown.length;
-    if (total >= minTotal) return;
-
-    const need = minTotal - total;
-    let added = 0;
-    added += await this._refillStatus(STATUS.ACTIVE, need);
-    if (added < need) added += await this._refillStatus(STATUS.UNKNOWN, need - added);
+  async _initialFillTimeboxed() {
+    let timer;
+    try {
+      await Promise.race([
+        this._fill(this.cfg.initialFill),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("initial_fill_timeout")), this.cfg.initialFillTimeoutMs);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
-  async _refillStatus(status, want) {
-    if (!this.shard) return 0;
-    if (want <= 0) return 0;
-
-    const lower = this.lower;
-    const upper = this.upper;
-
-    const cursorMetaKey = status === STATUS.ACTIVE ? "refill_cursor_active" : "refill_cursor_unknown";
-    let cursorKey = this._getMeta(cursorMetaKey) || lower;
-
-    const limitBase = this.cfg.refillBatch * 2;
-    const sql =
-      "SELECT key_id, key_plain FROM keys WHERE status=? AND key_id >= ? AND key_id < ? AND key_id > ? ORDER BY key_id LIMIT ?";
-
-    let added = 0;
+  async _refillToAtLeast(target) {
+    const start = this._getMeta(REFILL_CURSOR) ?? this.lower;
+    let cursorKey = start;
     let wrapped = false;
-    let poolFull = false;
-    let poolSize = status === STATUS.ACTIVE ? this.ringActive.length : this.ringUnknown.length;
-    const targetPool = status === STATUS.ACTIVE ? "active" : "unknown";
-
-    while (added < want) {
-      if (poolSize >= this.cfg.maxPoolSize) break;
-
-      const limit = Math.min(limitBase, (want - added) * 2);
-      const res = await this.env.KEY_DB.prepare(sql).bind(status, lower, upper, cursorKey, limit).all();
-      const rows = res.results || [];
-
-      if (rows.length === 0) {
-        if (wrapped) break;
-        cursorKey = lower;
+    let exhausted = false;
+    const revision = this.membershipRevision;
+    for (let page = 0; page < MAX_REFILL_PAGES && this.ring.length < target; page++) {
+      // Merge two ordered streams using the existing (status, key_id) index;
+      // one stable order irrespective of whether a key has been verified.
+      const op = wrapped ? "<=" : "<";
+      const range = `key_id > ? AND key_id ${op} ?`;
+      const sql = `SELECT key_id, key_plain, status FROM keys WHERE status=? AND ${range}
+        UNION ALL
+        SELECT key_id, key_plain, status FROM keys WHERE status=? AND ${range}
+        ORDER BY key_id LIMIT ?`;
+      const end = wrapped ? start : this.upper;
+      const out = await this.env.KEY_DB.prepare(sql)
+        .bind(STATUS.ACTIVE, cursorKey, end, STATUS.UNKNOWN, cursorKey, end, this.cfg.refillBatch).all();
+      if (revision !== this.membershipRevision) return; // A concurrent admin/report changed membership.
+      const rows = out.results || [];
+      if (!rows.length) {
+        if (wrapped || start === this.lower) {
+          exhausted = true;
+          break;
+        }
         wrapped = true;
+        cursorKey = this.lower;
         continue;
       }
 
-      cursorKey = rows[rows.length - 1].key_id;
-
-      // SQL write phase uses transactionSync
+      const added = [];
       this.ctx.storage.transactionSync(() => {
         for (const row of rows) {
-          if (added >= want) break;
-          if (poolSize >= this.cfg.maxPoolSize) {
-            poolFull = true;
-            break;
-          }
-          if (this.activeSet.has(row.key_id) || this.unknownSet.has(row.key_id)) continue;
-
-          this.ctx.storage.sql.exec(
-            "INSERT OR IGNORE INTO ring (key_id, key_plain, pool) VALUES (?, ?, ?)",
-            row.key_id,
-            row.key_plain,
-            targetPool,
-          );
-          const changed = this.ctx.storage.sql.exec("SELECT changes() AS n").one()?.n || 0;
-          if (changed > 0) {
-            added++;
-            poolSize++;
-            if (targetPool === "active") this.activeSet.add(row.key_id);
-            else this.unknownSet.add(row.key_id);
-          }
+          if (this.ring.length + added.length >= target) break;
+          // Only advance past rows we actually considered, not the unread tail.
+          cursorKey = row.key_id;
+          if (this.byId.has(row.key_id) || this.overrides.get(row.key_id)?.blocked) continue;
+          const pool = row.status === STATUS.ACTIVE ? "active" : "unknown";
+          const entry = this.sql.exec(
+            "INSERT INTO ring (key_id, key_plain, pool) VALUES (?, ?, ?) RETURNING seq, key_id, key_plain, pool",
+            row.key_id, row.key_plain, pool,
+          ).one();
+          added.push(entry);
         }
-
-        this._setMeta(cursorMetaKey, cursorKey);
+        this._setMeta(REFILL_CURSOR, cursorKey);
       });
-      if (poolFull) break;
+      this.ring.push(...added);
+      for (const entry of added) this.byId.set(entry.key_id, entry);
     }
 
-    if (added > 0) this._reloadRingsFromSQL();
-    return added;
-  }
-
-  _reloadRingsFromSQL() {
-    this.ringActive = this.ctx.storage.sql
-      .exec("SELECT seq, key_id, key_plain FROM ring WHERE pool='active' ORDER BY seq LIMIT ?", this.cfg.maxPoolSize)
-      .toArray();
-    this.ringUnknown = this.ctx.storage.sql
-      .exec("SELECT seq, key_id, key_plain FROM ring WHERE pool='unknown' ORDER BY seq LIMIT ?", this.cfg.maxPoolSize)
-      .toArray();
-    this._rebuildSets();
-    this._validateCursors();
-  }
-
-  // ============================================================================
-  // Key Management
-  // ============================================================================
-  _promoteKey(keyId) {
-    this.ctx.storage.sql.exec("UPDATE ring SET pool = 'active' WHERE key_id = ?", keyId);
-    this._reloadRingsFromSQL();
-  }
-
-  _removeKeyEverywhere(keyId) {
-    const wasInActive = this.activeSet.has(keyId);
-    const wasInUnknown = this.unknownSet.has(keyId);
-
-    // Always delete from SQL, even if this key is not currently in memory.
-    let sqlRingDeleted = 0;
-    this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec("DELETE FROM ring WHERE key_id = ?", keyId);
-      sqlRingDeleted = this.ctx.storage.sql.exec("SELECT changes() AS n").one()?.n || 0;
-      this.ctx.storage.sql.exec("DELETE FROM cooldown WHERE key_id = ?", keyId);
-    });
-
-    // Update memory only when this key is currently loaded.
-    if (wasInActive) {
-      this.ringActive = this.ringActive.filter((r) => r.key_id !== keyId);
+    if (this.ring.length < target) {
+      this._scheduleRefillNoEarlierThan(Date.now() + (exhausted ? REFILL_INTERVAL_MS : REFILL_ERROR_RETRY_MS));
     }
-    if (wasInUnknown) {
-      this.ringUnknown = this.ringUnknown.filter((r) => r.key_id !== keyId);
-    }
-    delete this.coolPersist[keyId];
-    this.coolEphemeral.delete(keyId);
-
-    if (wasInActive || wasInUnknown) {
-      this._rebuildSets();
-      this._validateCursors();
-    }
-
-    const found = wasInActive || wasInUnknown || sqlRingDeleted > 0;
-    return { found };
   }
 
-  // ============================================================================
-  // Alarm
-  // ============================================================================
-  async _ensureAlarmScheduled() {
+  async _scheduleAlarm(at) {
     const current = await this.ctx.storage.getAlarm();
-    if (current != null) return;
-    const jitter = Math.floor(Math.random() * 60_000);
-    await this.ctx.storage.setAlarm(Date.now() + 300_000 + jitter);
+    if (current == null || at < current) await this.ctx.storage.setAlarm(at);
   }
 
-  async _scheduleAlarmSoon() {
-    const current = await this.ctx.storage.getAlarm();
-    const jitter = Math.floor(Math.random() * 30_000);
-    const target = Date.now() + 1_000 + jitter;
-    if (current == null || target < current) await this.ctx.storage.setAlarm(target);
+  async _wakeForRefill() {
+    if (this.ring.length < this.cfg.target) {
+      await this._scheduleAlarm(Math.max(this.nextRefillAt, Date.now() + 1000));
+    }
   }
 
   async alarm() {
+    if (this.isQuotaGate) return;
     const now = Date.now();
-
-    // Cleanup expired cooldowns in SQL
-    this.ctx.storage.sql.exec("DELETE FROM cooldown WHERE until_ms <= ?", now);
-
-    // Also clean memory coolPersist
-    for (const [keyId, v] of Object.entries(this.coolPersist)) {
-      if (!v || typeof v.until_ms !== "number" || v.until_ms <= now) {
-        delete this.coolPersist[keyId];
-      }
+    this.sql.exec("DELETE FROM cooldown WHERE until_ms <= ?", now);
+    for (const map of [this.coolPersist, this.coolEphemeral]) {
+      for (const [keyId, until] of map) if (until <= now) map.delete(keyId);
     }
-
-    // Flush any pending cursor
-    if (this.cursorDirtyCount > 0) {
-      this._flushCursors();
-      this.cursorDirtyCount = 0;
-      this.cursorLastFlush = now;
-    }
-
-    // Flush any pending expired cooldowns
-    this._flushExpiredCooldowns();
-
-    // Refill if needed
-    const total = this.ringActive.length + this.ringUnknown.length;
-    const target = Math.max(this.cfg.minPoolSize, this.cfg.targetHotPoolSize);
-    if (total < target) {
-      try {
-        await this._refillToAtLeast(target);
-      } catch (e) {
-        console.error(`[shard-${safeLogShard(this.shard)}] refill failed:`, e?.message || e);
-      }
-    }
-
-    // Reschedule next alarm
-    const jitter = Math.floor(Math.random() * 60_000);
+    if (this.cursorDirtyCount > 0) this._checkpointCursor(now);
     try {
-      await this.ctx.storage.setAlarm(Date.now() + 300_000 + jitter);
-    } catch (e) {
-      console.error(`[shard-${safeLogShard(this.shard)}] setAlarm failed:`, e?.message || e);
+      await this._fill(this.cfg.target);
+    } catch {
+      console.error("Key inventory refresh failed", this.shard);
+    } finally {
+      const next = this.ring.length < this.cfg.target && this.nextRefillAt > now
+        ? this.nextRefillAt
+        : Date.now() + REFILL_INTERVAL_MS + Math.floor(Math.random() * 60_000);
+      await this._scheduleAlarm(next);
     }
   }
 
-  // ============================================================================
-  // Shard Initialization
-  // ============================================================================
-  async _ensureShardFromRequest(req) {
-    const shard = (req.headers.get("x-shard") || "").toLowerCase();
-    if (!isValidHex2(shard)) throw new Error("missing_or_invalid_x-shard");
+  _writeOverride(keyId, changedAt, blocked) {
+    this.sql.exec(
+      "INSERT OR REPLACE INTO key_override (key_id, changed_at, blocked) VALUES (?, ?, ?)",
+      keyId, changedAt, blocked ? 1 : 0,
+    );
+    if (blocked) this.sql.exec("DELETE FROM ring WHERE key_id=?", keyId);
+  }
 
-    if (this.shard && this.shard !== shard) throw new Error("shard_mismatch");
+  _applyOverrides(rows, blocked) {
+    const applied = [];
+    this.ctx.storage.transactionSync(() => {
+      for (const { key_id: id, changed_at: at } of rows) {
+        if (!KEY_ID.test(id) || !id.startsWith(this.shard) || !Number.isSafeInteger(at) || at <= 0) continue;
+        const old = this.overrides.get(id);
+        if (old && (old.changed_at > at || (old.changed_at === at && Boolean(old.blocked) === blocked))) continue;
+        this._writeOverride(id, at, blocked);
+        applied.push({ key_id: id, changed_at: at, blocked: blocked ? 1 : 0 });
+      }
+      if (applied.length) this._setMeta("refill_after_ms", 0);
+    });
+    if (!applied.length) return 0;
+    this.membershipRevision++;
+    this.nextRefillAt = 0;
+    for (const row of applied) this.overrides.set(row.key_id, row);
+    if (blocked) this._reloadRing();
+    return applied.length;
+  }
+
+  async _report(req) {
+    const data = await req.json().catch(() => null);
+    if (!data || typeof data.key_id !== "string" || !Number.isSafeInteger(data.observed_at) ||
+        data.observed_at <= 0 || data.observed_at > Date.now()) return badRequest("Invalid report");
+    const keyId = data.key_id;
+    const entry = this.byId.get(keyId);
+    if (!entry || (this.overrides.get(keyId)?.changed_at ?? 0) >= data.observed_at) return json({ ok: true });
+
+    let event;
+    if (data.outcome === "PROMOTE_OK" && entry.pool === "unknown") {
+      this.sql.exec("UPDATE ring SET pool='active' WHERE key_id=?", keyId);
+      entry.pool = "active"; // Same sequence; do not add a second slot.
+      event = { type: EVENT_TYPE.PROMOTE_ACTIVE };
+    } else if (data.outcome === "INVALID" && data.error_code === "invalid_api_key") {
+      if (this._applyOverrides([{ key_id: keyId, changed_at: data.observed_at }], true)) {
+        event = { type: EVENT_TYPE.MARK_INVALID, last_error: "invalid_api_key" };
+        await this._wakeForRefill();
+      }
+    } else if (data.outcome !== "PROMOTE_OK") {
+      return badRequest("Unknown outcome");
+    }
+
+    if (event) {
+      try {
+        await this.env.KEY_EVENTS.send({ ...event, key_id: keyId, observed_at: data.observed_at });
+      } catch {
+        // Retain the local override even if the dashboard's D1 state is stale.
+        console.error("Could not publish key status change", this.shard);
+      }
+    }
+    return json({ ok: true });
+  }
+
+  async _quota(req, path) {
+    if (path !== "/quota/pause") return json({ reason: "not_found" }, { status: 404 });
+    if (req.method === "POST") {
+      const data = await req.json().catch(() => null);
+      if (!Number.isSafeInteger(data?.until_ms) || data.until_ms <= 0) return badRequest("Invalid deadline");
+      if (data.until_ms > this.pauseUntil) {
+        this.sql.exec("INSERT OR REPLACE INTO quota_gate (id, until_ms) VALUES (1, ?)", data.until_ms);
+        this.pauseUntil = data.until_ms;
+      }
+    } else if (req.method !== "GET") {
+      return json({ reason: "method_not_allowed" }, { status: 405 });
+    }
+    return json({ until_ms: this.pauseUntil });
+  }
+
+  async fetch(req) {
+    const { pathname } = new URL(req.url);
+    if (this.isQuotaGate) return this._quota(req, pathname);
+    const shard = (req.headers.get("x-shard") || "").toLowerCase();
+    if (!isValidHex2(shard) || (this.shard && this.shard !== shard)) return badRequest("Invalid shard");
     if (!this.shard) {
       this._setShard(shard);
       this._setMeta("shard", shard);
     }
-    return shard;
-  }
 
-  // ============================================================================
-  // HTTP Handler
-  // ============================================================================
-  async fetch(req) {
-    await this._ensureShardFromRequest(req);
-
-    const url = new URL(req.url);
-
-    if (req.method === "POST" && url.pathname === "/lease") {
-      const now = Date.now();
-
-      const fromActive = this._pickFromRing(this.ringActive, "active", now);
-      if (fromActive) return json({ key_id: fromActive.key_id, key_plain: fromActive.key_plain, pool: "active" });
-
-      const fromUnknown = this._pickFromRing(this.ringUnknown, "unknown", now);
-      if (fromUnknown)
-        return json({ key_id: fromUnknown.key_id, key_plain: fromUnknown.key_plain, pool: "unknown" });
-
-      // Cold start: attempt fill
-      if (this.ringActive.length + this.ringUnknown.length === 0) {
-        try {
-          await this._initialFillTimeboxed();
-        } catch {
-          await this._scheduleAlarmSoon();
-          return json({ reason: "warming" }, { status: 503 });
-        }
-
-        const a2 = this._pickFromRing(this.ringActive, "active", now);
-        if (a2) return json({ key_id: a2.key_id, key_plain: a2.key_plain, pool: "active" });
-        const u2 = this._pickFromRing(this.ringUnknown, "unknown", now);
-        if (u2) return json({ key_id: u2.key_id, key_plain: u2.key_plain, pool: "unknown" });
+    if (req.method === "POST" && pathname === "/lease") {
+      if (this.ring.length === 0) {
+        try { await this._initialFillTimeboxed(); }
+        catch { /* scheduled refill can recover */ }
       }
-
-      await this._scheduleAlarmSoon();
-      return json({ reason: "pool_empty" }, { status: 503 });
+      const lease = this._lease(Date.now());
+      if (lease) return json(lease);
+      await this._wakeForRefill();
+      return json({ reason: "pool_empty_or_unavailable" }, { status: 503 });
     }
+    if (req.method === "POST" && pathname === "/report") return this._report(req);
 
-    if (req.method === "POST" && url.pathname === "/report") {
-      const payload = await req.json().catch(() => null);
-      if (!payload || typeof payload !== "object") return badRequest("Invalid JSON");
-
-      const keyId = payload.key_id;
-      const pool = payload.pool;
-      const outcome = payload.outcome;
-      const now = Date.now();
-
-      if (typeof keyId !== "string" || keyId.length < 8) return badRequest("Missing key_id");
-
-      if (outcome === "RATE_LIMIT") {
-        let ttlMs = typeof payload.ttl_ms === "number" ? payload.ttl_ms : 60_000;
-        ttlMs = clamp(ttlMs, 1_000, 86_400_000);
-        this._handleRateLimit(keyId, pool, ttlMs, now);
-        return json({ ok: true });
-      }
-
-      if (outcome === "INVALID" || outcome === "QUOTA") {
-        const removed = this._removeKeyEverywhere(keyId);
-
-        const type = outcome === "INVALID" ? EVENT_TYPE.MARK_INVALID : EVENT_TYPE.MARK_QUOTA;
-        const lastError = payload.error_code || "unknown";
-        try {
-          await this.env.KEY_EVENTS.send({ type, key_id: keyId, last_error: lastError });
-        } catch {
-          // Best-effort
-        }
-
-        if (this.ringActive.length + this.ringUnknown.length < this.cfg.minPoolSize) {
-          await this._scheduleAlarmSoon();
-        }
-
-        return json({ ok: true, removed: removed.found });
-      }
-
-      if (outcome === "PROMOTE_OK") {
-        if (this.unknownSet.has(keyId)) {
-          this._promoteKey(keyId);
-          try {
-            await this.env.KEY_EVENTS.send({ type: EVENT_TYPE.PROMOTE_ACTIVE, key_id: keyId });
-          } catch {
-            // Best-effort
-          }
-        }
-        return json({ ok: true });
-      }
-
-      if (outcome === "ERROR") {
-        let ttlMs =
-          typeof payload.ttl_ms === "number"
-            ? payload.ttl_ms
-            : 30_000 + Math.floor(Math.random() * 90_000);
-        ttlMs = clamp(ttlMs, 1_000, 300_000);
-        const until = now + ttlMs;
-        this._setEphemeralCooldown(keyId, until);
-        return json({ ok: true });
-      }
-
-      return badRequest("Unknown outcome");
+    if (req.method === "POST" && pathname === "/admin/status") {
+      const data = await req.json().catch(() => null);
+      if (!Array.isArray(data?.rows) || typeof data.blocked !== "boolean") return badRequest("Invalid status update");
+      const applied = this._applyOverrides(data.rows, data.blocked);
+      if (applied) await this._wakeForRefill();
+      return json({ ok: true, applied });
     }
-
-    if (req.method === "POST" && url.pathname === "/admin/remove") {
-      const payload = await req.json().catch(() => null);
-      const ids = Array.isArray(payload?.key_ids) ? payload.key_ids : [];
-      if (ids.length === 0) return badRequest("Provide key_ids");
-
-      let removed = 0;
-      for (const id of ids) {
-        const r = this._removeKeyEverywhere(String(id).toLowerCase());
-        if (r.found) removed += 1;
-      }
-      return json({ ok: true, removed });
-    }
-
-    return json({ error: { message: "Not found" } }, { status: 404 });
+    return json({ reason: "not_found" }, { status: 404 });
   }
 }

@@ -1,23 +1,16 @@
 # KeyCycler (Pro)
 
-基于 Cloudflare Workers + Durable Objects + D1 + Queues 的 OpenAI API Key 调度/轮换系统。
-
-面向「Key 很多（可达 100 万）、单 Key RPM 很低（例如 3）、高并发」场景：通过 **DO 调度** 做主动限频与冷却，显著减少 429；D1 只存长期状态（UNKNOWN/ACTIVE/INVALID/QUOTA），避免频繁写库；Queues 仅处理状态迁移。 如果使用场景是「Key 不多（低于 1万）、单 Key RPM 很高（例如 100）、高并发」，则需要考虑使用普通版本，架构更加简洁高效，节省资源，代码在main分支上。
-
-## 核心特性
-
-- 256 分片（`key_id` 前 2 个 hex 字符）+ 每分片一个 DO，水平扩展
-- 双热池：`ring_active` 优先，`ring_unknown` 兜底，冷启动可用
-- 渐进验证：UNKNOWN 被用到且请求非鉴权失败时自动提升为 ACTIVE
-- 429 冷却持久化：写入 SQLite-backed DO 存储，DO 重启不丢冷却
-- 写放大控制：成功请求不写 D1、不发 Queue；仅状态迁移写入
+基于 Cloudflare Workers、SQLite-backed Durable Objects、D1 和 Queues，调度已获授权的上游凭据。每个已装载、可用集合稳定的分片以单一游标轮换；ACTIVE 与 UNKNOWN 不再分优先级。此保证不包括未进热池的条目、分片之间不等容量或实例重启后的未保存租约。
 
 ## 架构概览
 
-- Worker `/v1/*`：代理到 Cloudflare AI Gateway（OpenAI provider）
-- DO `KeyShardV2`：发放 key（lease）+ 处理 429/失效/额度耗尽（report）+ alarm 补池
-- D1 `keys`：长期状态与管理查询
-- Queue `key-events`：只写入状态迁移（PROMOTE/INVALID/QUOTA）
+- Worker `/v1/*`：在发送上游请求之前最多查 3 个不同分片；拿到租约后检查共享暂停，最多请求上游 1 次，不重放客户端请求体。
+- 每个 `KeyShardV2`：持久热池、按序发放、最小发放间隔和定时补池。游标分批写本地 SQLite，不写 D1。旧版未到期的本地冷却记录继续生效；最小间隔仍是内存状态，重启会重置。
+- 同一现有 DO 命名空间内的一个专用对象：维护未知/共享限流域的暂停截止时间，不增加 Cloudflare 绑定，不读取 D1。正常请求多一次 DO 检查；单实例协调可能限制吞吐。
+- D1 `keys`：导入、启停及长期状态；按分片分页增补。满池正常发放不读写 D1。状态变更仍经 Queue；只有明确成功才提升 UNKNOWN，只有明确 `invalid_api_key` 本地停用。D1 状态通知不是同步。
+- 未知/共享额度：429 原样转发，并尊重上游等待时间，暂停同一部署的后续请求。403 等正常权限错误不会触发换凭据或批量停用。无可信的额度归属时不会假设不同 Key 可以另开额度。
+
+这是按授权范围分配普通流量的工具，不替代上游限流或入口鉴权。请独立限制对代理与管理入口的访问，不要提交真实凭据。
 
 ## 部署步骤
 
@@ -141,20 +134,29 @@ curl -X POST "https://<your-worker>/admin/keys/enable" \\
 
 ## 可调参数（环境变量）
 
-以下都为可选（有默认值）：
+- `DEFAULT_RPM` 默认 3。它是单条目的最小间隔，不替代上游整体限制。
+- `EXPECTED_GLOBAL_RPS`、`SAFETY` 用于计算每片目标热池，不是对线上吞吐的承诺。
+- `MAX_POOL_SIZE` 默认/硬上限 2,000，限制新增热池成员的总数。历史超过此值的已存成员不会在升级时被删掉。
+- `MIN_POOL_SIZE`、`REFILL_BATCH`、`INITIAL_FILL` 默认 200。一次补库最多 12 页，空池缺货会退避；导入和显式启用的条目须进入轮换池才会被选到。
+- `INITIAL_FILL_TIMEOUT_MS` 默认 3,000；到期先返回预热失败，补库可以继续。
 
-- `DEFAULT_RPM`（默认 3）
-- `EXPECTED_GLOBAL_RPS`（默认 2000）
-- `SAFETY`（默认 2.0）
-- `MIN_POOL_SIZE`（默认 300）
-- `REFILL_BATCH`（默认 200）
-- `INITIAL_FILL`（默认 200）
-- `INITIAL_FILL_TIMEOUT_MS`（默认 3000）
+## 升级检查
 
-## 注意事项
+1. 这是行为变化：旧版本收到 429/部分 4xx 会重放；此版本按单请求最多一次上游和共享暂停执行。不要让旧代理与新版本同时处理同一流量。
+2. 正式切换前停止旧流量并清空旧版 `key-events` 队列。旧消息没有观测时间，升级后不会应用。停用失败返回待同步的分片，不代表本地缓存已经更新；成功的停用不会被旧晋升事件撤销。
+3. DO 表自行迁移，仍使用 `KeyShardV2`，无新增 D1 schema/绑定。老版未过期的本地排除记录继续查；不要在无隔离测试和回退预案的情况下部署。DO 容量与跨地区时延需用自己的合法工作负载做验收。
+4. 如果队列不可用，明确失效的 Key 在该分片本地仍停用（管理员可重新启用）；D1 管理统计可能暂时不一致，现版本不会自动补发丢失的事件。共享暂停检查失败关闭请求；暂停写入失败只能保留触发实例的临时状态。已经通过检查并发出的请求不能撤回。
+5. 单个 Worker 实例的分片候选按独立顺序轮换；每个请求只查三个候选。稀疏分片或临时不可用时，即使其他分片有可用条目也可能返回 503。本版本没有全局严格公平保证。
 
-- 该项目不会在日志中打印明文 key（只可能出现 key_id 前缀）
-- D1 仅存长期状态，不存分钟级冷却；冷却由 SQLite-backed DO 持久化
-- 当前版本使用 `KeyShardV2`（SQLite-backed DO），不兼容旧 `KeyShard` 的历史内存/存储状态
-- 如果你希望在高峰期进一步降低 429，通常优先调大 `EXPECTED_GLOBAL_RPS` / `SAFETY` 以提升 DO 热池目标
+## 离线验证
 
+在干净的本地副本里使用 Node 24：
+
+```sh
+npm test
+npm run --silent bench:rotation
+npm ci
+npm run test:worker
+```
+
+基准从 Git 历史读取原版 `a6d6acf`；浅克隆可设 `BASE_REPO` 为包含原始文件的副本。测试通过实际导出的入口运行，凭据、上游和生产服务都不参与。
