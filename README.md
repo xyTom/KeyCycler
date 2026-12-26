@@ -1,14 +1,19 @@
 # KeyCycler
-这是一个基于 Cloudflare Workers 和 KV 存储的 API Key 轮换系统，能够自动管理多个 API Key，处理限流情况，并实现智能切换。
 
-## 功能特点
+基于 Cloudflare Workers 与 KV 的多 Key 公平轮换与自动故障转移代理。
 
-- 🔄 **智能 Key 轮换**：随机起点扫描，均匀利用所有 Key
-- ❄️ **冷却机制**：遇到 429 限流时自动将 Key 放入冷却池
-- ⏰ **动态 TTL**：根据 OpenAI 返回的限制头精准设置冷却时间
-- 🌍 **全局一致性**：使用 Cloudflare KV 实现跨区域状态同步
-- ⚡ **高性能**：KV 读操作本地 PoP 纳秒级返回
-- 🛡️ **限制保护**：单次请求最多尝试 15 个 Key，避免触发子请求限制
+## 行为和特性
+
+- **公平轮换**：加载时去掉空行、首尾空白与重复 Key；每个 Worker 实例首次处理请求时做一次 Fisher-Yates 洗牌，随后按单一游标顺序循环，并在异步读取 KV 前同步预留槽位，避免并发请求争抢同一个 Key 或因跳过冷却 Key 导致后续 Key 权重倾斜。
+- **单 Key 冷却与自动故障转移**：请求体在入口缓冲一次，最多扫描 15 个不同 Key：
+  - `429`（限流）：解析 `Retry-After` / `x-ratelimit-reset-*`（支持复合时长如 `2m3s` 与 HTTP-date），限制在 60 秒 ~ 24 小时之间，通过 `ctx.waitUntil` 异步写入该 Key 的 KV 冷却并记录本地即时退避，然后自动切换下一个健康 Key 重试。
+  - `insufficient_quota`（无论 429 还是 401/403）：将该 Key 写入 24 小时冷却（`quota`），自动切换下一个健康 Key 重试。
+  - `401`，以及明确属于 Key 本身不可用的 `403`（如 `account_deactivated`、`organization_disabled`、`invalid_api_key`）：将该 Key 写入 24 小时冷却（`invalid`），自动切换下一个健康 Key 重试。
+  - 其他请求级 / 网关 / 模型权限类 `403`：原样返回给客户端，不冷却 Key，也不切换重试，避免一次越权请求把多把健康 Key 拉黑。
+  - 上游明确返回的 `5xx`：不冷却 Key（共享故障不是 Key 的问题），最多尝试 3 次后把最后一次错误返回客户端。
+  - 网络错误 / 超时：上游可能已经处理了该 POST，因此不重放、不冷却 Key，直接把 500 返回客户端；其他 `4xx`（如 400）直接返回不重试。
+  - 本地长冷却（如 24 小时的 `quota` / `invalid`）在 60 秒传播保护期之后会重新查询 KV；若 KV 中的冷却已被手动删除，热实例会立即恢复使用该 Key。并发写入同一 Key 的冷却时保留更长的截止时间。
+- **安全细节**：不打印任何 Key 前缀日志；上游请求固定 `redirect: 'manual'` 防止凭据随重定向泄露；超时定时器在 `finally` 中清理。
 
 ## 部署步骤
 
@@ -27,7 +32,7 @@ npm install
 
 ### 3. 配置 OpenAI Keys
 
-编辑 `openai_keys.txt` 文件，每行放一个 OpenAI API Key：
+编辑 `src/openai_keys.txt` 文件，每行放一个 OpenAI API Key：
 
 ```
 sk-your-openai-key-1
@@ -45,14 +50,6 @@ npm run kv:create
 npm run kv:create-preview
 ```
 
-执行后会得到类似输出：
-```
-🌀 Creating namespace with title "openai-key-rotator-kv-COOL"
-✨ Success!
-Add the following to your configuration file in your kv_namespaces array:
-{ binding = "COOL", id = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" }
-```
-
 ### 5. 更新 wrangler.toml
 
 将上一步得到的 KV ID 填入 `wrangler.toml`：
@@ -64,100 +61,23 @@ id = "your-production-kv-id"
 preview_id = "your-preview-kv-id"
 ```
 
-### 6. 本地开发
+### 6. 本地开发与部署
 
 ```bash
 npm run dev
-```
-
-访问 `http://localhost:8787` 测试
-
-### 7. 部署到生产
-
-```bash
 npm run deploy
 ```
 
-## 使用方法
+## 离线验证
 
-部署后，你的 Worker 会获得一个 URL（如 `https://your-worker.your-subdomain.workers.dev`）。
-
-直接将这个 URL 作为 OpenAI API 的代理使用：
-
-```bash
-curl https://your-worker.your-subdomain.workers.dev/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "gpt-3.5-turbo",
-    "messages": [{"role": "user", "content": "Hello!"}]
-  }'
+```sh
+npm test
+npm run --silent bench:rotation
 ```
 
-或在代码中使用：
+`bench:rotation` 默认用 `git show` 读取固定提交的旧版 worker 做对比。浅克隆或源码压缩包里没有这段历史时，基准对比会自动跳过，只运行当前版本的断言；也可以用 `BASE_WORKER=/path/to/original/src/worker.js` 显式提供旧版文件。
 
-```javascript
-const response = await fetch('https://your-worker.your-subdomain.workers.dev/v1/chat/completions', {
-  method: 'POST',
-  headers: {
-    'Content-Type': 'application/json',
-  },
-  body: JSON.stringify({
-    model: 'gpt-3.5-turbo',
-    messages: [{ role: 'user', content: 'Hello!' }]
-  })
-});
+```sh
+npm ci
+npm run test:worker
 ```
-
-## 工作原理
-
-1. **随机选择起点**：每次请求从随机位置开始扫描 Key 列表
-2. **检查冷却状态**：查询 KV 存储，跳过正在冷却的 Key
-3. **调用 OpenAI API**：使用可用的 Key 发起请求
-4. **处理限流**：收到 429 响应时，将 Key 写入 KV 并设置 TTL
-5. **智能重试**：最多尝试 15 个 Key，避免无限循环
-
-## 配置说明
-
-### TTL 计算策略
-
-- 优先使用 `Retry-After` 头
-- 其次使用 `x-ratelimit-reset-requests` 头
-- 默认 60 秒，最小 30 秒，最大 24 小时
-- 添加 10% 随机抖动防止雪崩
-
-### 子请求限制
-
-- 每个 Key 最多 2 个子请求（KV get + OpenAI fetch）
-- 单次请求最多扫描 15 个 Key
-- 总计不超过 45 个子请求，安全低于 50 限制
-
-## 监控和调试
-
-### 查看 KV 存储状态
-
-```bash
-wrangler kv:key list --binding COOL
-```
-
-### 查看特定 Key 的冷却状态
-
-```bash
-wrangler kv:key get "sk-your-key" --binding COOL
-```
-
-### 手动清除冷却状态
-
-```bash
-wrangler kv:key delete "sk-your-key" --binding COOL
-```
-
-## 注意事项
-
-- ⚠️ 请妥善保管 `openai_keys.txt` 文件，不要提交到公共仓库
-- 🔄 KV 状态传播到全网可能需要 ~60 秒
-- 📊 建议至少配置 5-10 个 API Key 以获得最佳效果
-- 💰 注意 Cloudflare Workers 的计费规则和使用限制
-
-## 许可证
-
-MIT License

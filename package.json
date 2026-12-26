@@ -4,6 +4,9 @@
   "description": "API Key Cycler with Cloudflare Workers KV",
   "main": "src/worker.js",
   "scripts": {
+    "test": "node --experimental-vm-modules --test test/main-worker.test.mjs",
+    "bench:rotation": "node --experimental-vm-modules test/rotation-bench.mjs",
+    "test:worker": "node test/local-worker-smoke.mjs --full",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "kv:create": "wrangler kv namespace create KEY-CYCLER-COOL-DOWN-POOL",
@@ -19,6 +22,7 @@
   "author": "",
   "license": "MIT",
   "devDependencies": {
+    "miniflare": "4.20250617.5",
     "wrangler": "^4.23.0"
   }
 }
