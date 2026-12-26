@@ -8,7 +8,8 @@ const { Miniflare, Response } = nodeRequire('miniflare');
 const source = readFileSync(new URL('../src/worker.js', import.meta.url), 'utf8');
 const path = 'src/worker.js';
 const sent = [];
-let limited = false;
+let tripNext429 = false;
+const limitedAuths = new Set();
 const mf = new Miniflare({
   host: '127.0.0.1', port: 0, compatibilityDate: '2025-07-05',
   modules: [
@@ -17,10 +18,15 @@ const mf = new Miniflare({
   ],
   kvNamespaces: ['COOL'],
   outboundService: async req => {
+    const id = req.headers.get('authorization');
     sent.push({
-      id: req.headers.get('authorization'), body: await req.text(), query: new URL(req.url).search
+      id, body: await req.text(), query: new URL(req.url).search
     });
-    return limited
+    if (tripNext429) {
+      tripNext429 = false;
+      limitedAuths.add(id);
+    }
+    return limitedAuths.has(id)
       ? new Response('limited', { status: 429, headers: { 'Retry-After': '125' } })
       : new Response('ok');
   }
@@ -42,28 +48,26 @@ try {
     assert.equal(sent.filter(s => s.id === 'Bearer mock-' + id).length, 4);
   }
   assert.ok(sent.every(s => s.body === 'fixture-only' && s.query === '?run=smoke'));
-  limited = true;
-  const refused = await send();
-  assert.equal(refused.status, 429);
-  assert.equal(refused.headers.get('retry-after'), '125');
-  assert.equal(await refused.text(), 'limited');
-  assert.equal(sent.length, 13);
-  const local = await send();
-  assert.equal(local.status, 429);
-  assert.ok(Number(local.headers.get('retry-after')) > 0);
-  await local.text();
-  assert.equal(sent.length, 13);
-  const marker = await kv.get('__keycycler__:pause-until:v1');
-  assert.ok(Number(marker) > Date.now());
+
+  // Per-key 429 cooldown + automatic failover: 1st key hits 429, cools down in KV, request replays on 2nd healthy key -> 200.
+  tripNext429 = true;
+  const failover = await send();
+  assert.equal(failover.status, 200);
+  assert.equal(await failover.text(), 'ok');
+  assert.equal(sent.length, 14);
+  const cooledKey = sent[12].id.replace(/^Bearer /, '');
+  assert.notEqual(sent[12].id, sent[13].id);
+  assert.equal(await kv.get(cooledKey), 'cooling');
+
   console.log('PASS: Miniflare ' + nodeRequire('miniflare/package.json').version
-    + ', Worker fetch, local KV & mock upstream: 4/4/4, 429 returned, shared marker persisted, no replay.');
+    + ', Worker fetch, local KV & mock upstream: 4/4/4, per-key 429 cooldown persisted, automatic failover succeeded.');
 } finally {
   await mf.dispose();
 }
 
 // With --full, run two complete passes through workerd per population.
 if (process.argv.includes('--full')) {
-  for (const [size, mode] of [[1000, 'static-only'], [1800, 'compatibility']]) {
+  for (const size of [1000, 1800]) {
     const labels = Array.from({ length: size }, (_, i) => 'mock-' + i);
     const counts = new Map(labels.map(k => ['Bearer ' + k, 0]));
     const runtime = new Miniflare({
@@ -72,7 +76,7 @@ if (process.argv.includes('--full')) {
         { type: 'ESModule', path, contents: source },
         { type: 'Text', path: 'src/openai_keys.txt', contents: labels.join('\n') }
       ],
-      kvNamespaces: ['COOL'], bindings: { KEYCYCLER_POOL: mode },
+      kvNamespaces: ['COOL'],
       outboundService: req => {
         const id = req.headers.get('authorization');
         if (!counts.has(id)) return new Response(null, { status: 400 });
@@ -92,13 +96,7 @@ if (process.argv.includes('--full')) {
         }
         assert.ok([...counts.values()].every(count => count === round));
       }
-      const kv = await runtime.getKVNamespace('COOL');
-      await kv.put('__keycycler__:pause-until:v1', String(Date.now() + 120000), { expirationTtl: 120 });
-      const blocked = await runtime.dispatchFetch('https://local.invalid/v1/models');
-      await blocked.text();
-      assert.equal(blocked.status, 429);
-      assert.ok([...counts.values()].every(count => count === 2));
-      console.log('PASS: ' + mode + ', ' + size + ' mock slots, two full rounds, batches of 20; each used twice; paused request stayed local.');
+      console.log('PASS: ' + size + ' mock slots, two full rounds, batches of 20; each used twice.');
     } finally {
       await runtime.dispose();
     }

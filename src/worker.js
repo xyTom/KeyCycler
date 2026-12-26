@@ -1,14 +1,16 @@
 import keysTxt from './openai_keys.txt';
 
-const GATE = '__keycycler__:pause-until:v1';
-const ALL_KEYS = [...new Set(keysTxt.split(/\r?\n/).map(k => k.trim()).filter(k => k && k !== GATE))];
+const ALL_KEYS = [...new Set(keysTxt.split(/\r?\n/).map(k => k.trim()).filter(Boolean))];
 const MAX_SCAN_KEYS = 15;
+const MIN_KV_TTL_SECONDS = 60;
+const MAX_KV_TTL_SECONDS = 86_400; // 24 hours
+const MAX_ERROR_BYTES = 16 * 1024;
 
 // Each isolate has an independent random starting order. Never store request objects
 // or promises here. Reserve the next slot synchronously, before awaiting I/O.
 let shuffled = false;
 let cursor = 0;
-let pausedUntil = 0;
+const localCooldown = new Map(); // key -> untilMs (in-isolate guard ahead of KV propagation)
 
 function reserve(checked) {
   if (!shuffled) {
@@ -31,79 +33,110 @@ function unavailable() {
   return new Response('No eligible key in this scan', { status: 503 });
 }
 
-function limited() {
-  return new Response('Upstream rate limited', {
-    status: 429,
-    headers: {
-      'Retry-After': String(Math.max(1, Math.ceil((pausedUntil - Date.now()) / 1000))),
-      'Cache-Control': 'no-store'
-    }
-  });
+function isLocallyCooling(key, now) {
+  const until = localCooldown.get(key);
+  if (!until) return false;
+  if (until <= now) {
+    localCooldown.delete(key);
+    return false;
+  }
+  return true;
 }
 
-// Compatibility mode: include earlier per-key exclusions in the first batch.
-// Static-only installations have no per-key state. Both modes always check GATE.
-async function readState(env, key, first) {
-  if (!first) return env.COOL.get(key);
-  let marker;
-  let state = null;
-  if (env.KEYCYCLER_POOL === 'static-only') {
-    marker = await env.COOL.get(GATE);
-  } else {
-    const states = await env.COOL.get([GATE, key]);
-    marker = states.get(GATE);
-    state = states.get(key);
+function markCooling(env, ctx, key, reason, ttlSeconds) {
+  const ttl = Math.min(MAX_KV_TTL_SECONDS, Math.max(MIN_KV_TTL_SECONDS, Math.ceil(ttlSeconds)));
+  localCooldown.set(key, Date.now() + ttl * 1000);
+  const write = env.COOL.put(key, reason, { expirationTtl: ttl }).catch(err => {
+    console.error('Unable to persist key cooldown:', err?.message || err);
+  });
+  if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(write);
+}
+
+async function readUpstreamErrorCode(resp) {
+  const ct = resp.headers.get('content-type')?.toLowerCase() ?? '';
+  if (!ct.includes('application/json') || !resp.body ||
+      Number(resp.headers.get('content-length')) > MAX_ERROR_BYTES) return null;
+  const reader = resp.clone().body.getReader();
+  let complete = false;
+  try {
+    const bytes = new Uint8Array(MAX_ERROR_BYTES);
+    let count = 0;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) { complete = true; break; }
+      if (count + value.byteLength > bytes.length) return null;
+      bytes.set(value, count);
+      count += value.byteLength;
+    }
+    const data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, count)));
+    return typeof data?.error?.code === 'string' ? data.error.code : null;
+  } catch {
+    return null;
+  } finally {
+    if (!complete) void reader.cancel().catch(() => {});
   }
-  if (marker !== null) {
-    const until = Number(marker);
-    if (!Number.isSafeInteger(until) || until <= 0) throw Error('Invalid quota marker');
-    pausedUntil = Math.max(pausedUntil, until);
-  }
-  return state;
 }
 
 export default {
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
+    if (ALL_KEYS.length === 0) return unavailable();
+
+    const hasBody = req.body && req.method !== 'GET' && req.method !== 'HEAD';
+    const requestBody = hasBody ? await req.arrayBuffer() : null;
+
     const checked = new Set();
+    let lastResponse = null;
+
     while (checked.size < Math.min(MAX_SCAN_KEYS, ALL_KEYS.length)) {
-      if (pausedUntil > Date.now()) return limited();
       const key = reserve(checked);
+      if (isLocallyCooling(key, Date.now())) continue;
+
       let state;
       try {
-        state = await readState(env, key, checked.size === 1);
-      } catch {
-        return new Response('Eligibility check unavailable', { status: 503 });
+        state = await env.COOL.get(key);
+      } catch (err) {
+        console.error('KV cooldown lookup failed:', err?.message || err);
+        continue;
       }
-      // Another request may have received a 429 during this read.
-      if (pausedUntil > Date.now()) return limited();
       if (state !== null) continue;
 
-      // One upstream attempt only: never replay an operation under another credential.
-      const response = await callOpenAI(req, key);
+      const response = await callOpenAI(req, key, requestBody);
+      lastResponse = response;
+
       if (response.status === 429) {
-        // No project IDs: treat the pool as a shared quota. KV is eventually
-        // consistent; the immediate guard is local to this isolate.
-        const ttl = retrySeconds(response.headers);
-        const until = Date.now() + ttl * 1000;
-        if (until > pausedUntil) {
-          pausedUntil = until;
-          try {
-            await env.COOL.put(GATE, String(until), { expirationTtl: ttl });
-          } catch {
-            console.error('Unable to persist shared quota pause; local guard active');
-          }
+        const code = await readUpstreamErrorCode(response);
+        if (code === 'insufficient_quota') {
+          markCooling(env, ctx, key, 'quota', MAX_KV_TTL_SECONDS);
+        } else {
+          markCooling(env, ctx, key, 'cooling', retrySeconds(response.headers));
         }
+        continue;
       }
+
+      if (response.status === 401 || response.status === 403) {
+        const code = await readUpstreamErrorCode(response);
+        const reason = code === 'insufficient_quota' ? 'quota' : 'invalid';
+        markCooling(env, ctx, key, reason, MAX_KV_TTL_SECONDS);
+        continue;
+      }
+
+      if (response.status >= 500) {
+        markCooling(env, ctx, key, 'error', MIN_KV_TTL_SECONDS);
+        continue;
+      }
+
       return response;
     }
-    return unavailable();
+
+    return lastResponse || unavailable();
   }
 };
 
 function durationSeconds(value) {
-  if (!value) return 0;
-  if (/^\d+(?:\.\d+)?$/.test(value)) return Number(value);
-  const m = /^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?(?:(\d+)ms)?$/i.exec(value);
+  const v = value?.trim();
+  if (!v) return 0;
+  if (/^\d+(?:\.\d+)?$/.test(v)) return Number(v);
+  const m = /^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?(?:(\d+)ms)?$/i.exec(v);
   if (!m) return 0;
   return (Number(m[1]) || 0) * 86400 + (Number(m[2]) || 0) * 3600
     + (Number(m[3]) || 0) * 60 + (Number(m[4]) || 0) + (Number(m[5]) || 0) / 1000;
@@ -114,15 +147,16 @@ function retrySeconds(headers) {
   const seconds = /^\d+(?:\.\d+)?$/.test(retry)
     ? Number(retry)
     : (Date.parse(retry) - Date.now()) / 1000;
-  const wait = seconds > 0 ? seconds : Math.max(
+  const wait = Math.max(
+    seconds > 0 ? seconds : 0,
     durationSeconds(headers.get('x-ratelimit-reset-requests')),
     durationSeconds(headers.get('x-ratelimit-reset-tokens'))
   );
-  // KV requires a minimum TTL of 60 seconds. Never truncate a longer Retry-After.
-  return Math.max(60, Math.ceil(wait));
+  // KV requires a minimum TTL of 60 seconds; cap per-key cooldown at 24 hours.
+  return Math.min(MAX_KV_TTL_SECONDS, Math.max(MIN_KV_TTL_SECONDS, Math.ceil(wait || MIN_KV_TTL_SECONDS)));
 }
 
-async function callOpenAI(orig, key) {
+async function callOpenAI(orig, key, requestBody) {
   const url = new URL(orig.url);
   url.protocol = 'https:';
   url.hostname = 'gateway.ai.cloudflare.com';
@@ -133,7 +167,7 @@ async function callOpenAI(orig, key) {
   const init = {
     method: orig.method,
     headers: new Headers(orig.headers),
-    body: orig.body,
+    body: requestBody,
     redirect: 'manual', // Never forward an Authorization header across a redirect.
     cf: { cacheEverything: false }
   };

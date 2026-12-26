@@ -38,7 +38,7 @@ export async function runWorker(keys, {
   const record = (...args) => logs.push(args.join(' '));
   // No host fetch is exposed. Every outbound request terminates here.
   const context = createContext({
-    Request, Response, Headers, AbortController, setTimeout, clearTimeout, URL,
+    Request, Response, Headers, AbortController, setTimeout, clearTimeout, URL, TextDecoder,
     Date: class extends Date { static now() { return now(); } },
     Math: Object.assign(Object.create(Math), { random }),
     console: { log: record, error: record, warn: record },
