@@ -7,12 +7,22 @@ import assert from 'node:assert/strict';
 import { runWorker, seedRandom, mockKV, candidate } from './worker-fixture.mjs';
 
 const revision = 'a0c50756679c4a018af778fb9095176525e2dc3e';
-const baseline = process.env.BASE_WORKER
-  ? readFileSync(process.env.BASE_WORKER, 'utf8')
-  : execFileSync('git', ['show', revision + ':src/worker.js'], { encoding: 'utf8' });
 const digest = text => createHash('sha256').update(text.replaceAll('\r\n', '\n')).digest('hex');
-assert.equal(digest(baseline), '152b842dbe6901c79be90f7e56f9ec72e9d7c7a216239440bf2dd2869b7056de',
-  'Supply the original main worker from the pinned commit');
+// The pinned baseline is optional: shallow clones and source archives have no
+// git history. Candidate-only assertions still run; set BASE_WORKER to compare.
+let baseline = null;
+try {
+  baseline = process.env.BASE_WORKER
+    ? readFileSync(process.env.BASE_WORKER, 'utf8')
+    : execFileSync('git', ['show', revision + ':src/worker.js'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+} catch (err) {
+  if (process.env.BASE_WORKER) throw err;
+  console.error('Pinned baseline ' + revision + ' is unavailable (shallow clone or source archive); running candidate-only checks. Set BASE_WORKER to compare.');
+}
+if (baseline !== null) {
+  assert.equal(digest(baseline), '152b842dbe6901c79be90f7e56f9ec72e9d7c7a216239440bf2dd2869b7056de',
+    'Supply the original main worker from the pinned commit');
+}
 
 async function measure(source, keys, disabled, total, random, batchSize = 1, pool) {
   const eligible = keys.filter(k => !disabled.has(k));
@@ -40,11 +50,12 @@ async function measure(source, keys, disabled, total, random, batchSize = 1, poo
 }
 
 const result = {
-  revision, sourceSHA256: digest(baseline), candidateSHA256: digest(candidate),
+  revision, sourceSHA256: baseline === null ? null : digest(baseline), candidateSHA256: digest(candidate),
+  baselineCompared: baseline !== null,
   environment: 'Node ' + process.version + ', local Worker ESM, fake KV and upstream (all HTTP 200)',
   seed: 20261225, scenarios: {}
 };
-for (const [name, source] of [['before', baseline], ['after', candidate]]) {
+for (const [name, source] of (baseline === null ? [['after', candidate]] : [['before', baseline], ['after', candidate]])) {
   let slot = 0;
   const sweep = () => ((slot++ % 5) + 0.5) / 5;
   const trials = {
@@ -65,7 +76,7 @@ for (const [name, source] of [['before', baseline], ['after', candidate]]) {
   }
   result.scenarios[name] = trials;
 }
-assert.deepEqual(result.scenarios.before.fiveSlots.assignments, { A: 3, D: 9, E: 3 });
+if (baseline !== null) assert.deepEqual(result.scenarios.before.fiveSlots.assignments, { A: 3, D: 9, E: 3 });
 assert.deepEqual(result.scenarios.after.fiveSlots.assignments, { A: 5, D: 5, E: 5 });
 for (const [label, t] of Object.entries(result.scenarios.after)) {
   if (label === 'fiveSlots') continue;

@@ -8,8 +8,11 @@
 - **单 Key 冷却与自动故障转移**：请求体在入口缓冲一次，最多扫描 15 个不同 Key：
   - `429`（限流）：解析 `Retry-After` / `x-ratelimit-reset-*`（支持复合时长如 `2m3s` 与 HTTP-date），限制在 60 秒 ~ 24 小时之间，通过 `ctx.waitUntil` 异步写入该 Key 的 KV 冷却并记录本地即时退避，然后自动切换下一个健康 Key 重试。
   - `insufficient_quota`（无论 429 还是 401/403）：将该 Key 写入 24 小时冷却（`quota`），自动切换下一个健康 Key 重试。
-  - 其他 `401` / `403`（含 `invalid_api_key`、`account_deactivated` 等）：将该 Key 写入 24 小时冷却（`invalid`），自动切换下一个健康 Key 重试。
-  - `5xx` / 网络超时：将该 Key 写入 60 秒冷却（`error`），自动切换下一个健康 Key 重试；其他 `4xx`（如 400）直接返回不重试。
+  - `401`，以及明确属于 Key 本身不可用的 `403`（如 `account_deactivated`、`organization_disabled`、`invalid_api_key`）：将该 Key 写入 24 小时冷却（`invalid`），自动切换下一个健康 Key 重试。
+  - 其他请求级 / 网关 / 模型权限类 `403`：原样返回给客户端，不冷却 Key，也不切换重试，避免一次越权请求把多把健康 Key 拉黑。
+  - 上游明确返回的 `5xx`：不冷却 Key（共享故障不是 Key 的问题），最多尝试 3 次后把最后一次错误返回客户端。
+  - 网络错误 / 超时：上游可能已经处理了该 POST，因此不重放、不冷却 Key，直接把 500 返回客户端；其他 `4xx`（如 400）直接返回不重试。
+  - 本地长冷却（如 24 小时的 `quota` / `invalid`）在 60 秒传播保护期之后会重新查询 KV；若 KV 中的冷却已被手动删除，热实例会立即恢复使用该 Key。并发写入同一 Key 的冷却时保留更长的截止时间。
 - **安全细节**：不打印任何 Key 前缀日志；上游请求固定 `redirect: 'manual'` 防止凭据随重定向泄露；超时定时器在 `finally` 中清理。
 
 ## 部署步骤
@@ -70,6 +73,11 @@ npm run deploy
 ```sh
 npm test
 npm run --silent bench:rotation
+```
+
+`bench:rotation` 默认用 `git show` 读取固定提交的旧版 worker 做对比。浅克隆或源码压缩包里没有这段历史时，基准对比会自动跳过，只运行当前版本的断言；也可以用 `BASE_WORKER=/path/to/original/src/worker.js` 显式提供旧版文件。
+
+```sh
 npm ci
 npm run test:worker
 ```
