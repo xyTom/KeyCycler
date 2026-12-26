@@ -1,93 +1,140 @@
 import keysTxt from './openai_keys.txt';
 
-const ALL_KEYS = keysTxt.trim().split(/\r?\n/).map(k => k.trim()).filter(Boolean);
-const MAX_SCAN_KEYS = 15;                                      // 子请求安全窗口
+const GATE = '__keycycler__:pause-until:v1';
+const ALL_KEYS = [...new Set(keysTxt.split(/\r?\n/).map(k => k.trim()).filter(k => k && k !== GATE))];
+const MAX_SCAN_KEYS = 15;
+
+// Each isolate has an independent random starting order. Never store request objects
+// or promises here. Reserve the next slot synchronously, before awaiting I/O.
+let shuffled = false;
+let cursor = 0;
+let pausedUntil = 0;
+
+function reserve(checked) {
+  if (!shuffled) {
+    for (let i = ALL_KEYS.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [ALL_KEYS[i], ALL_KEYS[j]] = [ALL_KEYS[j], ALL_KEYS[i]];
+    }
+    shuffled = true;
+  }
+  // Other requests may have advanced the cursor while the last read was pending.
+  // The caller guarantees at least one unexamined slot.
+  while (checked.has(cursor)) cursor = (cursor + 1) % ALL_KEYS.length;
+  const slot = cursor;
+  checked.add(slot);
+  cursor = (cursor + 1) % ALL_KEYS.length;
+  return ALL_KEYS[slot];
+}
+
+function unavailable() {
+  return new Response('No eligible key in this scan', { status: 503 });
+}
+
+function limited() {
+  return new Response('Upstream rate limited', {
+    status: 429,
+    headers: {
+      'Retry-After': String(Math.max(1, Math.ceil((pausedUntil - Date.now()) / 1000))),
+      'Cache-Control': 'no-store'
+    }
+  });
+}
+
+// Compatibility mode: include earlier per-key exclusions in the first batch.
+// Static-only installations have no per-key state. Both modes always check GATE.
+async function readState(env, key, first) {
+  if (!first) return env.COOL.get(key);
+  let marker;
+  let state = null;
+  if (env.KEYCYCLER_POOL === 'static-only') {
+    marker = await env.COOL.get(GATE);
+  } else {
+    const states = await env.COOL.get([GATE, key]);
+    marker = states.get(GATE);
+    state = states.get(key);
+  }
+  if (marker !== null) {
+    const until = Number(marker);
+    if (!Number.isSafeInteger(until) || until <= 0) throw Error('Invalid quota marker');
+    pausedUntil = Math.max(pausedUntil, until);
+  }
+  return state;
+}
 
 export default {
-  async fetch(req, env, ctx) {
-    // 克隆请求体，避免多次使用时被消费
-    const requestBody = req.body ? await req.arrayBuffer() : null;
-    
-    // 随机平移窗口，均匀利用所有 Key
-    const offset = Math.floor(Math.random() * ALL_KEYS.length);
-    console.log(`Starting key rotation with offset: ${offset}, total keys: ${ALL_KEYS.length}`);
-
-    let scanned = 0;
-    for (let i = 0; scanned < MAX_SCAN_KEYS && i < ALL_KEYS.length; i++, scanned++) {
-      const key = ALL_KEYS[(offset + i) % ALL_KEYS.length];
-      console.log(`Trying key ${scanned + 1}/${MAX_SCAN_KEYS}: ${key.slice(0, 20)}...`);
-      
-      /* ---------- ① 查 KV，看是否在冷却 ---------- */
+  async fetch(req, env) {
+    const checked = new Set();
+    while (checked.size < Math.min(MAX_SCAN_KEYS, ALL_KEYS.length)) {
+      if (pausedUntil > Date.now()) return limited();
+      const key = reserve(checked);
+      let state;
       try {
-        if (await env.COOL.get(key)) {
-          console.log(`Key ${key.slice(0, 20)}... is cooling, skipping`);
-          continue;
+        state = await readState(env, key, checked.size === 1);
+      } catch {
+        return new Response('Eligibility check unavailable', { status: 503 });
+      }
+      // Another request may have received a 429 during this read.
+      if (pausedUntil > Date.now()) return limited();
+      if (state !== null) continue;
+
+      // One upstream attempt only: never replay an operation under another credential.
+      const response = await callOpenAI(req, key);
+      if (response.status === 429) {
+        // No project IDs: treat the pool as a shared quota. KV is eventually
+        // consistent; the immediate guard is local to this isolate.
+        const ttl = retrySeconds(response.headers);
+        const until = Date.now() + ttl * 1000;
+        if (until > pausedUntil) {
+          pausedUntil = until;
+          try {
+            await env.COOL.put(GATE, String(until), { expirationTtl: ttl });
+          } catch {
+            console.error('Unable to persist shared quota pause; local guard active');
+          }
         }
-      } catch (error) {
-        console.error(`Error checking KV for key ${key.slice(0, 20)}...:`, error.message);
-        continue;
       }
-
-      /* ---------- ② 调用 OpenAI ---------- */
-      console.log(`Calling OpenAI with key ${key.slice(0, 20)}...`);
-      const up = await callOpenAI(req, key, requestBody);
-      console.log(`OpenAI response status: ${up.status} for key ${key.slice(0, 10)}...`);
-      
-      if (up.status !== 429) {
-        console.log(`Returning response with status ${up.status}, scan completed`);
-        return mirrorHeaders(up);         // 成功，直接返回流式响应
-      }
-
-      /* ---------- ③ 触发限流：写 KV 并设置 TTL ---------- */
-      const ttl = calcTtl(up);                                 // 秒
-      console.log(`Key ${key.slice(0, 20)}... hit rate limit, cooling for ${ttl}s`);
-      ctx.waitUntil(env.COOL.put(key, 'cooling', { expirationTtl: ttl }));
+      return response;
     }
-
-    console.log(`All keys exhausted or cooling. Scanned: ${scanned} keys`);
-    return new Response('OpenAI keys cooling or exhausted', { status: 503 });
+    return unavailable();
   }
 };
 
-/* ----- 工具函数 ----- */
-
-// 60 s–24 h 动态 TTL（+10 % 抖动）
-function calcTtl(r) {
-  const retry = parseInt(r.headers.get('retry-after') || '0', 10);
-  const reset = parseInt(r.headers.get('x-ratelimit-reset-requests') || '0', 10);
-  let ttl = retry > 0 ? retry : reset || 60;
-  ttl = Math.min(Math.max(ttl, 60), 86_400);
-  ttl += Math.floor(ttl * 0.1 * Math.random());
-  return ttl;
+function durationSeconds(value) {
+  if (!value) return 0;
+  if (/^\d+(?:\.\d+)?$/.test(value)) return Number(value);
+  const m = /^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?(?:(\d+)ms)?$/i.exec(value);
+  if (!m) return 0;
+  return (Number(m[1]) || 0) * 86400 + (Number(m[2]) || 0) * 3600
+    + (Number(m[3]) || 0) * 60 + (Number(m[4]) || 0) + (Number(m[5]) || 0) / 1000;
 }
 
-function mirrorHeaders(up) {
-  // 直接返回流式响应，不读取 body
-  const out = new Response(up.body, {
-    status: up.status,
-    statusText: up.statusText,
-    headers: up.headers
-  });
-  
-  // 只复制必要的限流头部
-  ['x-ratelimit-remaining-requests', 'x-ratelimit-reset-requests'].forEach(h => {
-    const v = up.headers.get(h);
-    if (v) out.headers.set(h, v);
-  });
-  
-  return out;
+function retrySeconds(headers) {
+  const retry = headers.get('retry-after')?.trim() || '';
+  const seconds = /^\d+(?:\.\d+)?$/.test(retry)
+    ? Number(retry)
+    : (Date.parse(retry) - Date.now()) / 1000;
+  const wait = seconds > 0 ? seconds : Math.max(
+    durationSeconds(headers.get('x-ratelimit-reset-requests')),
+    durationSeconds(headers.get('x-ratelimit-reset-tokens'))
+  );
+  // KV requires a minimum TTL of 60 seconds. Never truncate a longer Retry-After.
+  return Math.max(60, Math.ceil(wait));
 }
 
-async function callOpenAI(orig, key, requestBody) {
+async function callOpenAI(orig, key) {
   const url = new URL(orig.url);
+  url.protocol = 'https:';
   url.hostname = 'gateway.ai.cloudflare.com';
+  url.port = '';
   // Cloudflare AI Gateway 格式：保留完整的原始路径
   url.pathname = `/v1/84d85b35ee225a9bcc9f41df796aacb9/openai-worker/openai${url.pathname}`;
 
   const init = {
     method: orig.method,
     headers: new Headers(orig.headers),
-    body: requestBody, // 使用预先读取的请求体
+    body: orig.body,
+    redirect: 'manual', // Never forward an Authorization header across a redirect.
     cf: { cacheEverything: false }
   };
 
@@ -107,20 +154,19 @@ async function callOpenAI(orig, key, requestBody) {
   init.signal = controller.signal;
 
   try {
-    const response = await fetch(url, init);
-    clearTimeout(timeoutId);
-    return response;
-  } catch (error) {
-    clearTimeout(timeoutId);
+    return await fetch(url, init);
+  } catch {
     // 超时或网络错误返回 500
     return new Response(JSON.stringify({
       error: {
         message: 'Request failed',
         type: 'network_error'
       }
-    }), { 
+    }), {
       status: 500,
       headers: { 'Content-Type': 'application/json' }
     });
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
