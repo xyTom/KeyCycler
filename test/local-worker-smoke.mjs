@@ -14,7 +14,8 @@ const modules = readdirSync(join(root, "src"), { recursive: true })
   .map(p => ({ type: "ESModule", path: "src/" + p, contents: readFileSync(join(root, "src", p), "utf8") }));
 modules.sort((a, b) => Number(b.path === "src/worker.js") - Number(a.path === "src/worker.js"));
 const sent = [];
-let mode = "ok";
+let tripNext429 = false;
+const limitedAuths = new Set();
 const local = new Miniflare({
   host: "127.0.0.1", port: 0, compatibilityDate: "2025-07-05",
   modules,
@@ -27,15 +28,22 @@ const local = new Miniflare({
   queueProducers: { KEY_EVENTS: "fixture-key-events" },
   queueConsumers: { "fixture-key-events": { maxBatchSize: 5, maxBatchTimeout: 1 } },
   outboundService: async request => {
+    const auth = request.headers.get("authorization");
     sent.push({
       body: await request.text(),
-      auth: request.headers.get("authorization"),
+      auth,
       path: new URL(request.url).pathname,
       query: new URL(request.url).search,
     });
-    if (mode === "limited") return new Response("upstream fixture rate limit", {
-      status: 429, headers: { "retry-after": "125" },
-    });
+    if (tripNext429) {
+      tripNext429 = false;
+      limitedAuths.add(auth);
+    }
+    if (limitedAuths.has(auth)) {
+      return new Response("upstream fixture rate limit", {
+        status: 429, headers: { "retry-after": "125" },
+      });
+    }
     return new Response("data: ok\n\n", { headers: { "content-type": "text/event-stream" } });
   },
 });
@@ -93,22 +101,18 @@ try {
     await advance();
   }
 
-  mode = "limited";
-  const limited = await send();
-  assert.equal(limited.status, 429);
-  assert.equal(limited.headers.get("retry-after"), "125");
-  assert.equal(await limited.text(), "upstream fixture rate limit");
-  const denied = await send();
-  assert.equal(denied.status, 429);
-  await denied.text();
-  assert.equal(sent.length, 11);
+  // Per-key 429 cooldown + automatic failover: 1st attempt hits 429, replays body with a 2nd healthy key and returns 200.
+  const beforeFailover = sent.length;
+  tripNext429 = true;
+  const failoverResp = await send();
+  assert.equal(failoverResp.status, 200);
+  assert.equal(await failoverResp.text(), "data: ok\n\n");
+  assert.equal(sent.length, beforeFailover + 2);
+  assert.notEqual(sent[beforeFailover].auth, sent[beforeFailover + 1].auth);
+  assert.equal(sent[beforeFailover + 1].body, "fixture-only");
 
-  const gate = keys.get(keys.idFromName("proxy-shared-quota-v1"));
-  const shared = await gate.fetch("https://do/quota/pause");
-  assert.equal(shared.status, 200);
-  assert.ok((await shared.json()).until_ms > Date.now() + 100000);
   console.log("PASS: locked Miniflare " + require("miniflare/package.json").version +
-    " real Worker / D1 / SQLite DO: mixed ring two passes; POST and streaming; admin disable; shared pause persists; no replay.");
+    " real Worker / D1 / SQLite DO: mixed ring two passes; POST and streaming; admin disable; per-key 429 failover.");
 } finally {
   await local.dispose();
 }

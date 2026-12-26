@@ -1,8 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
 
-import { EVENT_TYPE, PROXY_QUOTA_GATE, SHARD_COUNT, STATUS } from "../constants.js";
+import { EVENT_TYPE, SHARD_COUNT, STATUS } from "../constants.js";
 import { badRequest, json } from "../lib/http.js";
-import { clamp } from "../lib/rate_limit.js";
+import { clamp, MAX_RATE_LIMIT_TTL_MS, MIN_RATE_LIMIT_TTL_MS } from "../lib/rate_limit.js";
 import { isValidHex2, shardUpperBound } from "../lib/shard.js";
 
 const CURSOR_FLUSH_EVERY = 64;
@@ -18,21 +18,12 @@ export class KeyShardV2 extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
 
-    this.isQuotaGate = ctx.id.toString() === env.KEY_SHARD.idFromName(PROXY_QUOTA_GATE).toString();
-    if (this.isQuotaGate) {
-      ctx.blockConcurrencyWhile(async () => {
-        this.sql.exec("CREATE TABLE IF NOT EXISTS quota_gate (id INTEGER PRIMARY KEY, until_ms INTEGER NOT NULL)");
-        this.pauseUntil = this.sql.exec("SELECT until_ms FROM quota_gate WHERE id=1").toArray()[0]?.until_ms ?? 0;
-      });
-      return;
-    }
-
     this.cfg = this._loadConfig(env);
     this.ring = [];
     this.byId = new Map();
     this.overrides = new Map();
-    this.coolPersist = new Map(); // Unexpired pre-upgrade exclusions only.
-    this.coolEphemeral = new Map();
+    this.coolPersist = new Map(); // key_id -> { until_ms, streak, last_429_at }
+    this.coolEphemeral = new Map(); // key_id -> until_ms
     this.cursorSeq = 0;
     this.cursorDirtyCount = 0;
     this.cursorLastFlush = 0;
@@ -67,6 +58,11 @@ export class KeyShardV2 extends DurableObject {
       refillBatch: clamp(parseInt(env.REFILL_BATCH || "200", 10) || 200, 1, cap),
       initialFill: clamp(parseInt(env.INITIAL_FILL || "200", 10) || 200, 1, cap),
       initialFillTimeoutMs: Math.max(1, parseInt(env.INITIAL_FILL_TIMEOUT_MS || "3000", 10) || 3000),
+      streakDecayMs: 5 * 60_000,
+      unknownMaxStreak: 6,
+      activeMaxStreak: 3,
+      unknownCapMs: 30 * 60_000,
+      activeCapMs: 10 * 60_000,
     };
   }
 
@@ -103,8 +99,12 @@ export class KeyShardV2 extends DurableObject {
 
   _loadFromSQL() {
     const now = Date.now();
-    for (const row of this.sql.exec("SELECT key_id, until_ms FROM cooldown WHERE until_ms > ?", now)) {
-      this.coolPersist.set(row.key_id, row.until_ms);
+    for (const row of this.sql.exec("SELECT key_id, until_ms, streak, last_429_at FROM cooldown WHERE until_ms > ?", now)) {
+      this.coolPersist.set(row.key_id, {
+        until_ms: row.until_ms,
+        streak: row.streak || 0,
+        last_429_at: row.last_429_at || 0,
+      });
     }
     for (const row of this.sql.exec("SELECT key_id, changed_at, blocked FROM key_override")) {
       this.overrides.set(row.key_id, row);
@@ -166,7 +166,7 @@ export class KeyShardV2 extends DurableObject {
       const entry = ring[(low + i) % ring.length];
       const id = entry.key_id;
       if (this.overrides.get(id)?.blocked ||
-          (this.coolPersist.get(id) || 0) > now ||
+          (this.coolPersist.get(id)?.until_ms || 0) > now ||
           (this.coolEphemeral.get(id) || 0) > now) continue;
       this.cursorSeq = entry.seq;
       this.coolEphemeral.set(id, now + this.cfg.minIntervalMs);
@@ -175,6 +175,35 @@ export class KeyShardV2 extends DurableObject {
       return { key_id: id, key_plain: entry.key_plain, pool: entry.pool, leased_at: now };
     }
     return null;
+  }
+
+  _handleRateLimit(keyId, pool, baseTtlMs, nowMs) {
+    const existing = this.coolPersist.get(keyId) || { until_ms: 0, streak: 0, last_429_at: 0 };
+    let streak = existing.streak || 0;
+    if (nowMs - (existing.last_429_at || 0) > this.cfg.streakDecayMs) streak = 0;
+
+    const isUnknown = pool === "unknown";
+    const maxStreak = isUnknown ? this.cfg.unknownMaxStreak : this.cfg.activeMaxStreak;
+    const backoffCapMs = isUnknown ? this.cfg.unknownCapMs : this.cfg.activeCapMs;
+    streak = Math.min(streak, maxStreak);
+
+    const clampedBase = clamp(baseTtlMs, MIN_RATE_LIMIT_TTL_MS, MAX_RATE_LIMIT_TTL_MS);
+    const effectiveCap = Math.max(clampedBase, backoffCapMs);
+    let ttlMs = Math.min(clampedBase * Math.pow(2, streak), effectiveCap);
+    ttlMs += Math.floor(ttlMs * 0.1 * Math.random());
+    ttlMs = clamp(ttlMs, MIN_RATE_LIMIT_TTL_MS, MAX_RATE_LIMIT_TTL_MS);
+
+    const entry = {
+      until_ms: nowMs + ttlMs,
+      streak: Math.min(streak + 1, maxStreak),
+      last_429_at: nowMs,
+    };
+    this.coolPersist.set(keyId, entry);
+    this.sql.exec(
+      "INSERT OR REPLACE INTO cooldown (key_id, until_ms, streak, last_429_at) VALUES (?, ?, ?, ?)",
+      keyId, entry.until_ms, entry.streak, entry.last_429_at,
+    );
+    return entry;
   }
 
   _scheduleRefillNoEarlierThan(at) {
@@ -276,11 +305,13 @@ export class KeyShardV2 extends DurableObject {
   }
 
   async alarm() {
-    if (this.isQuotaGate) return;
     const now = Date.now();
     this.sql.exec("DELETE FROM cooldown WHERE until_ms <= ?", now);
-    for (const map of [this.coolPersist, this.coolEphemeral]) {
-      for (const [keyId, until] of map) if (until <= now) map.delete(keyId);
+    for (const [keyId, entry] of this.coolPersist) {
+      if (entry.until_ms <= now) this.coolPersist.delete(keyId);
+    }
+    for (const [keyId, until] of this.coolEphemeral) {
+      if (until <= now) this.coolEphemeral.delete(keyId);
     }
     if (this.cursorDirtyCount > 0) this._checkpointCursor(now);
     try {
@@ -301,6 +332,7 @@ export class KeyShardV2 extends DurableObject {
       keyId, changedAt, blocked ? 1 : 0,
     );
     if (blocked) this.sql.exec("DELETE FROM ring WHERE key_id=?", keyId);
+    this.sql.exec("DELETE FROM cooldown WHERE key_id=?", keyId);
   }
 
   _applyOverrides(rows, blocked) {
@@ -318,7 +350,11 @@ export class KeyShardV2 extends DurableObject {
     if (!applied.length) return 0;
     this.membershipRevision++;
     this.nextRefillAt = 0;
-    for (const row of applied) this.overrides.set(row.key_id, row);
+    for (const row of applied) {
+      this.overrides.set(row.key_id, row);
+      this.coolPersist.delete(row.key_id);
+      this.coolEphemeral.delete(row.key_id);
+    }
     if (blocked) this._reloadRing();
     return applied.length;
   }
@@ -332,16 +368,36 @@ export class KeyShardV2 extends DurableObject {
     if (!entry || (this.overrides.get(keyId)?.changed_at ?? 0) >= data.observed_at) return json({ ok: true });
 
     let event;
-    if (data.outcome === "PROMOTE_OK" && entry.pool === "unknown") {
-      this.sql.exec("UPDATE ring SET pool='active' WHERE key_id=?", keyId);
-      entry.pool = "active"; // Same sequence; do not add a second slot.
-      event = { type: EVENT_TYPE.PROMOTE_ACTIVE };
-    } else if (data.outcome === "INVALID" && data.error_code === "invalid_api_key") {
+    if (data.outcome === "PROMOTE_OK") {
+      if (entry.pool === "unknown") {
+        this.sql.exec("UPDATE ring SET pool='active' WHERE key_id=?", keyId);
+        entry.pool = "active"; // Same sequence; do not add a second slot.
+        event = { type: EVENT_TYPE.PROMOTE_ACTIVE };
+      }
+    } else if (data.outcome === "RATE_LIMIT") {
+      const ttlMs = typeof data.ttl_ms === "number" && Number.isFinite(data.ttl_ms) ? data.ttl_ms : 60_000;
+      const cd = this._handleRateLimit(keyId, entry.pool, ttlMs, Date.now());
+      return json({ ok: true, until_ms: cd.until_ms });
+    } else if (data.outcome === "ERROR") {
+      const rawTtl = typeof data.ttl_ms === "number" && Number.isFinite(data.ttl_ms)
+        ? data.ttl_ms
+        : 30_000 + Math.floor(Math.random() * 90_000);
+      const ttlMs = clamp(rawTtl, MIN_RATE_LIMIT_TTL_MS, 300_000);
+      this.coolEphemeral.set(keyId, Date.now() + ttlMs);
+      return json({ ok: true });
+    } else if (data.outcome === "QUOTA") {
       if (this._applyOverrides([{ key_id: keyId, changed_at: data.observed_at }], true)) {
-        event = { type: EVENT_TYPE.MARK_INVALID, last_error: "invalid_api_key" };
+        const lastError = typeof data.error_code === "string" && data.error_code ? data.error_code : "insufficient_quota";
+        event = { type: EVENT_TYPE.MARK_QUOTA, last_error: lastError };
         await this._wakeForRefill();
       }
-    } else if (data.outcome !== "PROMOTE_OK") {
+    } else if (data.outcome === "INVALID") {
+      if (this._applyOverrides([{ key_id: keyId, changed_at: data.observed_at }], true)) {
+        const lastError = typeof data.error_code === "string" && data.error_code ? data.error_code : "unknown_auth_error";
+        event = { type: EVENT_TYPE.MARK_INVALID, last_error: lastError };
+        await this._wakeForRefill();
+      }
+    } else {
       return badRequest("Unknown outcome");
     }
 
@@ -356,24 +412,8 @@ export class KeyShardV2 extends DurableObject {
     return json({ ok: true });
   }
 
-  async _quota(req, path) {
-    if (path !== "/quota/pause") return json({ reason: "not_found" }, { status: 404 });
-    if (req.method === "POST") {
-      const data = await req.json().catch(() => null);
-      if (!Number.isSafeInteger(data?.until_ms) || data.until_ms <= 0) return badRequest("Invalid deadline");
-      if (data.until_ms > this.pauseUntil) {
-        this.sql.exec("INSERT OR REPLACE INTO quota_gate (id, until_ms) VALUES (1, ?)", data.until_ms);
-        this.pauseUntil = data.until_ms;
-      }
-    } else if (req.method !== "GET") {
-      return json({ reason: "method_not_allowed" }, { status: 405 });
-    }
-    return json({ until_ms: this.pauseUntil });
-  }
-
   async fetch(req) {
     const { pathname } = new URL(req.url);
-    if (this.isQuotaGate) return this._quota(req, pathname);
     const shard = (req.headers.get("x-shard") || "").toLowerCase();
     if (!isValidHex2(shard) || (this.shard && this.shard !== shard)) return badRequest("Invalid shard");
     if (!this.shard) {

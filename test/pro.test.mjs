@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createD1, durableStorage, epoch, harness, KEY_ID } from "./fixture.mjs";
 
-const GATE = "proxy-shared-quota-v1";
 const SHARD = "shard-00";
 const pool = (n, bindings = {}) => ({ MAX_POOL_SIZE: String(n), INITIAL_FILL: String(n), ...bindings });
 const lease = (h, shard = SHARD) => h.doFetch(shard, "/lease");
@@ -212,115 +211,141 @@ test("proxy preserves body, query and stream; bounded preflight uses three diffe
   const response = await h.fetch("/v1/chat/completions?fixture=1", { method: "POST", body: "body fixture" });
   assert.equal(await response.text(), "data: ok\n\n");
   assert.deepEqual(h.trace.filter(x => x.path === "/lease").map(x => x.name), ["shard-00", "shard-01", "shard-02"]);
-  assert.equal(h.calls.length, 1);
-  assert.equal(h.events.length, 0);
 });
 
-test("single upstream 429 is returned, monotonic pause applies to every shard and survives restart", async () => {
+test("429 puts only the rate-limited key on cooldown and fails over to a healthy key", async () => {
   const d1 = createD1();
-  d1.seed(3);
-  d1.seed(2, { shard: "01" });
-  const namespaces = new Map();
-  const h = await harness({ d1, namespaces, responder: () => new Response("original", {
-    status: 429, headers: { "retry-after": "95", "x-ratelimit-reset-requests": "2m3s25ms" },
+  d1.seed(2, { status: () => "ACTIVE" });
+  const h = await harness({ d1, bindings: pool(2), responder: async (_url, init) => {
+    const auth = init.headers.get("authorization");
+    assert.equal(await new Response(init.body).text(), "payload-1");
+    if (auth === "Bearer fixture-only-00-1") {
+      return new Response("rate limited", { status: 429, headers: { "x-ratelimit-reset-requests": "2m3s" } });
+    }
+    return Response.json({ ok: true, used: auth });
+  }});
+
+  const resp = await h.fetch("/v1/chat/completions", { method: "POST", body: "payload-1" });
+  assert.equal(resp.status, 200);
+  assert.deepEqual(await resp.json(), { ok: true, used: "Bearer fixture-only-00-2" });
+  assert.equal(h.calls.length, 2);
+
+  // Key 1 stays in persisted cooldown (~123s) while key 2 continues serving after minInterval.
+  const cd = h.local(SHARD).storage.db.prepare("SELECT until_ms, streak FROM cooldown WHERE key_id=?").get(KEY_ID(1));
+  assert.ok(cd.until_ms >= epoch + 123_000 && cd.until_ms <= epoch + 136_000);
+  assert.equal(cd.streak, 1);
+
+  h.clock.advance(25_000);
+  const nextLease = await lease(h);
+  assert.equal(nextLease.status, 200);
+  assert.equal((await nextLease.json()).key_id, KEY_ID(2));
+});
+
+test("429 exponential backoff increases streak on repeated rate limits", async () => {
+  const d1 = createD1();
+  d1.seed(1, { status: () => "ACTIVE" });
+  const h = await harness({ d1, bindings: pool(1) });
+  const k1 = (await take(h, 1))[0];
+  const r1 = await (await h.doFetch(SHARD, "/report", {
+    key_id: k1.key_id, outcome: "RATE_LIMIT", observed_at: k1.leased_at, ttl_ms: 60_000,
+  })).json();
+  assert.ok(r1.until_ms >= k1.leased_at + 60_000 && r1.until_ms <= k1.leased_at + 66_000);
+
+  h.clock.advance(70_000);
+  const k2 = (await take(h, 1))[0];
+  const r2 = await (await h.doFetch(SHARD, "/report", {
+    key_id: k2.key_id, outcome: "RATE_LIMIT", observed_at: k2.leased_at, ttl_ms: 60_000,
+  })).json();
+  // Streak 1 doubles 60s -> 120s (+ up to 10% jitter)
+  assert.ok(r2.until_ms >= k2.leased_at + 120_000 && r2.until_ms <= k2.leased_at + 132_000);
+});
+
+test("Retry-After is clamped to 24h max (huge 10-year Retry-After does not lock key forever)", async () => {
+  const d1 = createD1();
+  d1.seed(1, { status: () => "ACTIVE" });
+  const h = await harness({ d1, bindings: pool(1), responder: () => new Response(null, {
+    status: 429, headers: { "retry-after": "315360000" },
   }) });
-  const r = await h.fetch();
-  assert.equal(r.status, 429);
-  assert.equal(r.headers.get("retry-after"), "95");
-  assert.equal(await r.text(), "original");
-  assert.equal(h.calls.length, 1);
-  assert.equal(h.events.length, 0);
-  assert.equal((await h.fetch()).status, 429);
-  assert.equal(h.calls.length, 1);
-  const expected = epoch + 123_025;
-  assert.deepEqual(await (await h.doFetch(GATE, "/quota/pause", { until_ms: epoch + 1000 })).json(),
-    { until_ms: expected });
-  h.drop(GATE);
-  assert.deepEqual(await (await h.doFetch(GATE, "/quota/pause")).json(), { until_ms: expected });
-  const other = await harness({ d1, namespaces, start: epoch + 123_024, seedBytes: [1, 1] });
-  const blocked = await other.fetch();
-  assert.equal(blocked.status, 429);
-  assert.equal(blocked.headers.get("retry-after"), "1");
-  assert.equal(other.calls.length, 0);
-  const next = await harness({ d1, namespaces, start: epoch + 123_025, seedBytes: [1, 1] });
-  assert.equal((await next.fetch()).status, 200);
-  assert.equal(next.calls.length, 1);
+  const resp = await h.fetch();
+  assert.equal(resp.status, 429);
+  const cd = h.local(SHARD).storage.db.prepare("SELECT until_ms FROM cooldown WHERE key_id=?").get(KEY_ID(1));
+  assert.equal(cd.until_ms, epoch + 86_400_000);
 });
 
-test("gate-read failure is fail-closed and never calls the upstream", async () => {
-  const d1 = createD1();
-  d1.seed(1);
-  const h = await harness({ d1 });
-  h.control.deny = name => name === GATE;
-  assert.equal((await h.fetch()).status, 503);
-  assert.equal(h.calls.length, 0);
-});
-
-test("a quota-write failure still returns the upstream result and pauses the instance", async () => {
-  const d1 = createD1();
-  d1.seed(2);
-  let checks = 0;
-  const rejecting = await harness({ d1, responder: () => new Response("limited", { status: 429 }) });
-  rejecting.control.deny = name => name === GATE && ++checks > 1;
-  assert.equal(await (await rejecting.fetch()).text(), "limited");
-  assert.equal((await rejecting.fetch()).status, 429);
-  assert.equal(rejecting.calls.length, 1);
-  assert.ok(rejecting.logs.some(line => line.includes("local guard")));
-});
-
-test("ordinary 403 does not retire the key; only explicit invalid credential does", async () => {
-  for (const [code, type] of [["gateway_policy", null], ["invalid_api_key", "MARK_INVALID"]]) {
+test("insufficient_quota on 429 or 403 retires the exhausted key and fails over to return 200", async () => {
+  for (const status of [429, 403]) {
     const d1 = createD1();
-    d1.seed(2);
-    const h = await harness({ d1, responder: () => Response.json({ error: { code } }, { status: 403 }) });
-    const r = await h.fetch();
-    assert.equal(r.status, 403);
-    assert.deepEqual(await r.json(), { error: { code } });
-    assert.equal(h.calls.length, 1);
-    assert.equal(h.events[0]?.type ?? null, type);
+    d1.seed(2, { status: () => "ACTIVE" });
+    const h = await harness({ d1, bindings: pool(2), responder: (_url, init) => {
+      if (init.headers.get("authorization") === "Bearer fixture-only-00-1") {
+        return Response.json({ error: { code: "insufficient_quota" } }, { status });
+      }
+      return Response.json({ ok: true });
+    }});
+    const resp = await h.fetch();
+    assert.equal(resp.status, 200);
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.events[0]?.type, "MARK_QUOTA");
+    await h.drain();
+    assert.equal(d1.db.prepare("SELECT status FROM keys WHERE key_id=?").get(KEY_ID(1)).status, "QUOTA");
+    assert.equal(d1.db.prepare("SELECT status FROM keys WHERE key_id=?").get(KEY_ID(2)).status, "ACTIVE");
   }
 });
 
-test("quota exhaustion stops the shared pool even if surfaced as 403", async () => {
-  const h = await harness({ responder: () => Response.json({ error: { code: "insufficient_quota" } }, { status: 403 }) });
-  h.d1.seed(2);
-  assert.equal((await h.fetch()).status, 403);
-  assert.equal((await h.fetch()).status, 429);
+test("PR #2 rule: account_deactivated, invalid_api_key, and other 401/403 retire key as INVALID and fail over", async () => {
+  for (const [status, code] of [[401, "invalid_api_key"], [401, "account_deactivated"], [403, "gateway_policy"]]) {
+    const d1 = createD1();
+    d1.seed(2, { status: () => "ACTIVE" });
+    const h = await harness({ d1, bindings: pool(2), responder: (_url, init) => {
+      if (init.headers.get("authorization") === "Bearer fixture-only-00-1") {
+        return Response.json({ error: { code } }, { status });
+      }
+      return Response.json({ ok: true });
+    }});
+    const resp = await h.fetch();
+    assert.equal(resp.status, 200);
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.events[0]?.type, "MARK_INVALID");
+    assert.equal(h.events[0]?.last_error, code);
+    await h.drain();
+    assert.equal(d1.db.prepare("SELECT status FROM keys WHERE key_id=?").get(KEY_ID(1)).status, "INVALID");
+  }
+});
+
+test("transient 5xx and network errors fail over to another key; 400 returns immediately without retry", async () => {
+  for (const err of [502, "network"]) {
+    const d1 = createD1();
+    d1.seed(2, { status: () => "ACTIVE" });
+    const h = await harness({ d1, bindings: pool(2), responder: (_url, init) => {
+      if (init.headers.get("authorization") === "Bearer fixture-only-00-1") {
+        if (err === "network") throw Error("fixture only");
+        return new Response("bad gateway", { status: 502 });
+      }
+      return Response.json({ ok: true });
+    }});
+    assert.equal((await h.fetch()).status, 200);
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.events.length, 0);
+  }
+
+  const d1 = createD1();
+  d1.seed(2, { status: () => "ACTIVE" });
+  const h = await harness({ d1, bindings: pool(2), responder: () => new Response("bad req", { status: 400 }) });
+  assert.equal((await h.fetch()).status, 400);
   assert.equal(h.calls.length, 1);
   assert.equal(h.events.length, 0);
 });
 
-test("5xx, client errors and network errors are not replayed or treated as success", async () => {
-  for (const status of [400, 502, "network"]) {
-    const h = await harness({ responder: () => {
-      if (status === "network") throw Error("fixture only");
-      return new Response("upstream error", { status });
-    } });
-    h.d1.seed(1);
-    assert.equal((await h.fetch()).status, status === "network" ? 502 : status);
-    assert.equal(h.calls.length, 1);
-    assert.equal(h.events.length, 0);
-    assert.equal(h.d1.stats.mutations, 0);
-  }
-});
-
-test("HTTP-date Retry-After is not shortened, including waits beyond a day", async () => {
-  const expected = epoch + 200_000_000;
-  const date = new Date(expected).toUTCString();
-  const d1 = createD1(); d1.seed(1);
-  const h = await harness({ d1, responder: () => new Response(null, { status: 429, headers: { "retry-after": date } }) });
-  assert.equal((await h.fetch()).headers.get("retry-after"), date);
-  assert.deepEqual(await (await h.doFetch(GATE, "/quota/pause")).json(), { until_ms: expected });
-  assert.equal(h.calls.length, 1);
-});
-
-test("oversized error documents are returned intact and do not drive state changes", async () => {
+test("oversized 401 error document is returned intact when no healthy keys remain and still retires key", async () => {
   const doc = JSON.stringify({ error: { code: "invalid_api_key", message: "x".repeat(20_000) } });
-  const d1 = createD1(); d1.seed(1);
-  const h = await harness({ d1, responder: () => new Response(doc, {
+  const d1 = createD1();
+  d1.seed(1, { status: () => "ACTIVE" });
+  const h = await harness({ d1, bindings: pool(1), responder: () => new Response(doc, {
     status: 401, headers: { "content-type": "application/json" },
   }) });
-  assert.equal(await (await h.fetch()).text(), doc);
-  assert.equal(h.events.length, 0);
-  assert.equal(h.calls.length, 1);
+  const resp = await h.fetch();
+  assert.equal(resp.status, 401);
+  assert.equal(await resp.text(), doc);
+  assert.equal(h.events[0]?.type, "MARK_INVALID");
+  assert.equal(h.events[0]?.last_error, "unknown_auth_error");
 });

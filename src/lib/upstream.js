@@ -46,13 +46,13 @@ export function buildGatewayUrl(origUrl, env) {
   return url;
 }
 
-export async function callUpstream(origReq, env, apiKey) {
+export async function callUpstream(origReq, env, apiKey, requestBody) {
   const url = buildGatewayUrl(origReq.url, env);
 
   const init = {
     method: origReq.method,
     headers: new Headers(origReq.headers),
-    body: origReq.body,
+    body: requestBody === undefined ? origReq.body : requestBody,
     redirect: "manual", // Never send a credential to a redirect target.
     cf: { cacheEverything: false },
   };
